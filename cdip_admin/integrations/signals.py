@@ -64,6 +64,35 @@ def disable_pull_tasks_when_no_longer_a_provider(sender, **kwargs):
             config.periodic_task.save()
 
 
+def _sync_pull_tasks(integration):
+    """Pull tasks run only while routing delivers this provider's data.
+
+    Arrows have no RouteProvider rows, so the M2M receivers never see them.
+    """
+    enabled = integration.enabled and integration.routing_rules.exists()
+    for config in integration.periodic_pull_action_configurations:
+        task = config.periodic_task
+        if task and task.enabled != enabled:
+            task.enabled = enabled
+            task.save()
+
+
+@receiver(post_save, sender=Route)
+def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, **kwargs):
+    if raw or not instance.provider_id:
+        return
+    _sync_pull_tasks(Integration.objects.get(pk=instance.provider_id))
+
+
+@receiver(post_delete, sender=Route)
+def sync_pull_tasks_on_arrow_deleted(sender, instance, **kwargs):
+    if not instance.provider_id:
+        return
+    integration = Integration.objects.filter(pk=instance.provider_id).first()
+    if integration:  # gone when the delete cascaded from the integration itself
+        _sync_pull_tasks(integration)
+
+
 # ---------------------------------------------------------------------------
 # Default route invariant (spec: docs/superpowers/specs/2026-09-18-default-route-invariant-design.md §5.1)
 #

@@ -1,13 +1,16 @@
+import uuid
+
 import django_filters
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.db import transaction
-from django.db.models import Count, Prefetch, Q, Subquery
+from django.db import IntegrityError, transaction
+from django.db.models import Case, Count, F, Prefetch, Q, Subquery, When
 from rest_framework.permissions import IsAuthenticated
 
 from activity_log.models import ActivityLog
 from integrations.models import Route, get_user_integrations_qs, get_integrations_owners_qs, get_user_sources_qs, \
     get_user_routes_qs, GundiTrace, IntegrationAction, AmbiguousDefaultRouteError
 from integrations.models import IntegrationType, Integration
+from integrations import neighborhood, provider_views
 # Aliased: `SourceFilter` in this module is the DRF FilterSet imported above, not the
 # model of the same name.
 from integrations.models import Source, SourceFilter as SourceFilterModel
@@ -23,7 +26,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from gundi_core.schemas.v2 import StreamPrefixEnum
 from . import serializers as v2_serializers
-from .pagination import FilterSourcesPagination
+from .pagination import FilterSourcesPagination, ProviderViewsPagination
 from . import permissions
 from . import filters as custom_filters
 
@@ -485,6 +488,7 @@ class RoutesView(viewsets.ModelViewSet):
     ordering = ['id']
     search_fields = [  # Default search fields (used in the global search box)
         "name", "owner__name",  # Routes
+        "provider__name", "destination__name",  # Arrows
         "data_providers__name",  # Providers
         "data_providers__type__name",
         "data_providers__type__value",
@@ -504,7 +508,7 @@ class RoutesView(viewsets.ModelViewSet):
 
     def get_queryset(self):
         # Returns a list with the routes that the user is allowed to see
-        queryset = get_user_routes_qs(user=self.request.user)
+        queryset = provider_views.with_return_of(get_user_routes_qs(user=self.request.user))
         if self.action == "retrieve":
             # Only the detail view serializes filters, and only these three columns are
             # read while grouping them.
@@ -519,6 +523,161 @@ class RoutesView(viewsets.ModelViewSet):
                 ),
             )
         return queryset
+
+    @staticmethod
+    def _include_returns(request) -> bool:
+        return request.query_params.get("include_returns", "true").lower() not in ("false", "0")
+
+    def list(self, request, *args, **kwargs):
+        # Three readings of the same collection. With `integration_id` it is the routes
+        # around one integration, for the flow map. With a provider, destination or id
+        # filter it is the flat list those filters have always returned. Otherwise it is one
+        # provider view per provider, so a page never splits a provider's routes.
+        if "integration_id" in request.query_params:
+            return self._list_around_integration(request)
+        include_returns = self._include_returns(request)
+        if RouteFilter.base_filters.keys() & request.query_params.keys():
+            queryset = self.filter_queryset(self.get_queryset())
+            if not include_returns:
+                queryset = queryset.filter(return_of_id__isnull=True)
+            page = self.paginate_queryset(queryset)
+            serializer = self.get_serializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+        return self._list_by_provider(request, include_returns)
+
+    def _list_by_provider(self, request, include_returns):
+        # A page is a list of groups, each a provider view. A route with no ends at all (a
+        # legacy route not yet migrated) is a group of its own, and a draft with only a
+        # destination belongs to that destination's view, not to this list.
+        matching = self.filter_queryset(self.get_queryset()).filter(
+            Q(provider__isnull=False) | Q(destination__isnull=True)
+        )
+        if not include_returns:
+            matching = matching.filter(return_of_id__isnull=True)
+        # A return belongs to the provider of the original it returns for.
+        rows = self.get_queryset().filter(pk__in=matching.values("pk")).annotate(
+            group_id=Case(
+                When(provider__isnull=True, then=F("id")),
+                When(return_of_id__isnull=False, then=F("destination_id")),
+                default=F("provider_id"),
+            )
+        )
+        providers = Integration.objects.filter(pk__in=rows.values("group_id")).order_by("name", "id")
+        unattached = rows.filter(provider__isnull=True).order_by("created_at", "id")
+        if owner := request.query_params.get("owner"):
+            try:
+                owner_id = uuid.UUID(owner)
+            except ValueError:
+                raise drf_exceptions.ValidationError({"owner": "A valid organization id is required."})
+            providers = providers.filter(owner_id=owner_id)
+            unattached = unattached.filter(owner_id=owner_id)
+        groups = list(providers.values_list("pk", flat=True)) + list(unattached.values_list("pk", flat=True))
+        paginator = ProviderViewsPagination()
+        page = paginator.paginate_queryset(groups, request, view=self)
+        order = {group_id: index for index, group_id in enumerate(page)}
+        routes = sorted(
+            rows.filter(group_id__in=order.keys()).select_related("provider", "destination"),
+            key=lambda r: (order[r.group_id], r.created_at, r.pk),
+        )
+        data = self.get_serializer(routes, many=True).data
+        return paginator.get_paginated_response(data)
+
+    def _list_around_integration(self, request):
+        params = request.query_params
+        try:
+            start_id = uuid.UUID(str(params["integration_id"]))
+        except ValueError:
+            raise drf_exceptions.ValidationError({"integration_id": "A valid integration id is required."})
+        hop = None
+        if params.get("hop") not in (None, ""):
+            if not params["hop"].isdigit() or int(params["hop"]) < 1:
+                raise drf_exceptions.ValidationError({"hop": "Use a whole number of 1 or more."})
+            hop = int(params["hop"])
+        # Not visible and not existing look the same.
+        generics.get_object_or_404(get_user_integrations_qs(user=request.user), pk=start_id)
+        hop_of, arrows, truncated = neighborhood.get_neighborhood(start_id, hop)
+        drafts = list(
+            get_user_routes_qs(user=request.user).filter(
+                Q(provider_id=start_id, destination__isnull=True)
+                | Q(provider__isnull=True, destination_id=start_id)
+            )
+        )
+        route_hop = {r.pk: 1 + min(hop_of[r.provider_id], hop_of[r.destination_id]) for r in arrows}
+        route_hop.update({d.pk: 1 for d in drafts})
+        annotated = {
+            r.pk: r
+            for r in self.get_queryset().filter(pk__in=[r.pk for r in arrows]).select_related(
+                "provider", "destination"
+            )
+        }
+        # The return flag of routes the user cannot see still decides what `include_returns`
+        # leaves out.
+        is_return = dict(
+            provider_views.with_return_of(Route.objects.filter(pk__in=[r.pk for r in arrows]))
+            .values_list("pk", "return_of_id")
+        )
+        if not self._include_returns(request):
+            arrows = [r for r in arrows if not is_return[r.pk]]
+        visible_integrations = provider_views.visible_integration_ids(
+            request.user, {i for r in arrows for i in (r.provider_id, r.destination_id)}
+        )
+        draft_rows = {d.pk: d for d in self.get_queryset().filter(pk__in=[d.pk for d in drafts])}
+        entries = []
+        for route in sorted(arrows + drafts, key=lambda r: (route_hop[r.pk], r.created_at, r.pk)):
+            shown = annotated.get(route.pk) or draft_rows.get(route.pk)
+            if shown is None:
+                entries.append({
+                    "id": None,
+                    "provider": {"id": str(route.provider_id)},
+                    "destination": {"id": str(route.destination_id)},
+                    "return_of": None,
+                    "hop": route_hop[route.pk],
+                })
+                continue
+            entry = dict(self.get_serializer(shown).data)
+            for end in ("provider", "destination"):
+                end_id = getattr(shown, f"{end}_id")
+                if end_id and end_id not in visible_integrations and entry.get(end):
+                    entry[end] = {"id": str(end_id)}
+            for key in ("data_providers", "destinations"):
+                entry[key] = [i for i in entry[key] if uuid.UUID(str(i["id"])) in visible_integrations]
+            entry["hop"] = route_hop[route.pk]
+            entries.append(entry)
+        return Response({"results": entries, "truncated": truncated})
+
+    def _group_provider_id(self):
+        """The provider whose group a route belongs to: its own provider, or for a return
+        route the provider of the original."""
+        route = self.get_object()
+        if not route.provider_id:
+            raise drf_exceptions.ValidationError({"detail": "A route with no provider has no group."})
+        original_id = provider_views.return_of(route)
+        if original_id:
+            return Route.objects.values_list("provider_id", flat=True).get(pk=original_id)
+        return route.provider_id
+
+    @action(detail=True, methods=["patch"], url_path="group/enabled", url_name="group-enabled")
+    def switch_group(self, request, pk=None):
+        """The group switch: write `enabled` on every route downstream of the provider."""
+        enabled = request.data.get("enabled") if isinstance(request.data, dict) else None
+        if not isinstance(enabled, bool):
+            raise drf_exceptions.ValidationError({"enabled": "true or false is required."})
+        provider_id = self._group_provider_id()
+        return Response({"changed": provider_views.set_group_enabled(provider_id, enabled, request.user)})
+
+    @action(detail=True, methods=["patch"], url_path="group/settings", url_name="group-settings")
+    def edit_group_settings(self, request, pk=None):
+        """Edit the provider's shared settings once and propagate them to its out-routes."""
+        settings = request.data.get("settings") if isinstance(request.data, dict) else None
+        if not isinstance(settings, dict):
+            raise drf_exceptions.ValidationError({"settings": "An object is required."})
+        rules = provider_views.RULE_KEYS & settings.keys()
+        if rules:
+            raise drf_exceptions.ValidationError(
+                {"settings": f"{', '.join(sorted(rules))} is a rule of one route, not a shared setting."}
+            )
+        provider_id = self._group_provider_id()
+        return Response({"changed": provider_views.apply_shared_settings(provider_id, settings, request.user)})
 
     @action(detail=True, methods=["delete"], url_path="configuration")
     def delete_configuration(self, request, pk: str | None = None) -> Response:
@@ -564,6 +723,10 @@ class RoutesView(viewsets.ModelViewSet):
     def handle_exception(self, exc):
         if isinstance(exc, AmbiguousDefaultRouteError):
             exc = v2_serializers.AmbiguousDefaultRouteConflict(exc)
+        # Two requests creating the same pair pass validation together; the unique
+        # constraint settles it.
+        if isinstance(exc, IntegrityError) and "unique_route_provider_destination" in str(exc):
+            exc = v2_serializers.RoutePairConflict()
         return super().handle_exception(exc)
 
 

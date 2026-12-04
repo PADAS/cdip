@@ -675,6 +675,8 @@ class RouteAdmin(admin.ModelAdmin):
     autocomplete_fields = (
         "owner",
         "configuration",
+        "provider",
+        "destination",
     )
     inlines = (
         RouteProviderInline,

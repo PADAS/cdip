@@ -1,0 +1,192 @@
+"""Provider views: computed from the routes, never stored.
+
+A provider view is a provider's out-routes plus the return routes that come back to it.
+When D -> M and M -> D both exist, the older one is the original and the newer one is the
+return, so only the original makes its provider appear in the list.
+"""
+from django.db import transaction
+from django.db.models import OuterRef, Q, Subquery
+
+from accounts.models import AccountProfileOrganization
+from core.enums import RoleChoices
+from integrations.models import (
+    Integration,
+    Route,
+    RouteConfiguration,
+    get_user_integrations_qs,
+    get_user_routes_qs,
+)
+
+# Rules live on one route and never propagate; everything else in a configuration is a
+# shared setting of the provider.
+RULE_KEYS = frozenset({"field_mappings"})
+
+
+def shared_settings(configuration):
+    data = (configuration.data if configuration else None) or {}
+    return {k: v for k, v in data.items() if k not in RULE_KEYS}
+
+
+def arrows():
+    return Route.objects.filter(
+        superseded=False, provider__isnull=False, destination__isnull=False
+    )
+
+
+def with_return_of(queryset):
+    """Annotate `return_of_id`: the older route between the same two integrations in the
+    opposite direction, which makes this one its return. Ties on `created_at` break by id."""
+    older_reverse = Route.objects.filter(
+        superseded=False,
+        provider_id=OuterRef("destination_id"),
+        destination_id=OuterRef("provider_id"),
+    ).filter(
+        Q(created_at__lt=OuterRef("created_at"))
+        | Q(created_at=OuterRef("created_at"), id__lt=OuterRef("id"))
+    )
+    return queryset.annotate(
+        return_of_id=Subquery(older_reverse.order_by("created_at", "id").values("id")[:1])
+    )
+
+
+def return_of(route):
+    """The id of the original route `route` returns for, or None."""
+    return (
+        with_return_of(Route.objects.filter(pk=route.pk))
+        .values_list("return_of_id", flat=True)
+        .first()
+    )
+
+
+def provider_drafts():
+    return Route.objects.filter(
+        superseded=False, provider__isnull=False, destination__isnull=True
+    )
+
+
+def destination_drafts():
+    return Route.objects.filter(
+        superseded=False, provider__isnull=True, destination__isnull=False
+    )
+
+
+def listed_provider_ids():
+    """Providers that get an entry: they own an original arrow or a draft."""
+    originals = with_return_of(arrows()).filter(return_of_id__isnull=True)
+    return Q(id__in=originals.values("provider_id")) | Q(
+        id__in=provider_drafts().values("provider_id")
+    )
+
+
+def provider_originals(provider_id):
+    """The provider's out-routes that are not returns, oldest first."""
+    return (
+        with_return_of(arrows().filter(provider_id=provider_id))
+        .filter(return_of_id__isnull=True)
+        .select_related("configuration")
+        .order_by("created_at", "id")
+    )
+
+
+def settings_for_new_route(provider, destination):
+    """A configuration carrying a copy of the provider's shared settings for a route about
+    to be created, or None. A return route (the opposite arrow already exists) and a draft
+    get nothing."""
+    if provider is None or destination is None:
+        return None
+    if arrows().filter(provider=destination, destination=provider).exists():
+        return None
+    for route in provider_originals(provider.pk):
+        settings = shared_settings(route.configuration)
+        if settings:
+            return RouteConfiguration.objects.create(data=settings)
+    return None
+
+
+def visible_integration_ids(user, integration_ids):
+    return set(
+        get_user_integrations_qs(user=user)
+        .filter(pk__in=integration_ids)
+        .values_list("pk", flat=True)
+    )
+
+
+def visible_route_ids(user, routes):
+    return set(
+        get_user_routes_qs(user=user)
+        .filter(pk__in=[r.pk for r in routes])
+        .values_list("pk", flat=True)
+    )
+
+
+def _writable(user, routes):
+    """Ids of `routes` owned by an organization the user administers. A group can reach
+    routes of other organizations that the user may see but not change."""
+    if user.is_superuser:
+        return {r.pk for r in routes}
+    admin_orgs = set(
+        AccountProfileOrganization.objects.filter(
+            accountprofile__user=user, role=RoleChoices.ADMIN.value
+        ).values_list("organization_id", flat=True)
+    )
+    return {r.pk for r in routes if r.owner_id in admin_orgs}
+
+
+def group_routes(provider_id):
+    """Every route downstream of the provider: its out-routes, their return routes and the
+    routes that follow them, however many hops away. `seen` stops cycles such as D -> M -> D."""
+    seen = {provider_id}
+    frontier = {provider_id}
+    routes = {}
+    while frontier:
+        found = list(arrows().filter(provider_id__in=frontier))
+        frontier = set()
+        for route in found:
+            routes[route.pk] = route
+            if route.destination_id not in seen:
+                seen.add(route.destination_id)
+                frontier.add(route.destination_id)
+    return list(routes.values())
+
+
+def apply_shared_settings(provider_id, settings, user):
+    """Write `settings` as the shared settings of every out-route of the provider the user
+    can edit, keeping each route's rules. Returns how many routes changed."""
+    originals = list(provider_originals(provider_id))
+    writable = _writable(user, originals)
+    changed = 0
+    with transaction.atomic():
+        for route in originals:
+            if route.pk not in writable:
+                continue
+            current = (route.configuration.data if route.configuration else None) or {}
+            data = {k: v for k, v in current.items() if k in RULE_KEYS}
+            data.update(settings)
+            if route.configuration is None:
+                if not settings:
+                    continue
+                route.configuration = RouteConfiguration.objects.create(data=data)
+                route.save(update_fields=["configuration"])
+            elif current != data:
+                route.configuration.data = data
+                route.configuration.save()
+            else:
+                continue
+            changed += 1
+    return changed
+
+
+def set_group_enabled(provider_id, enabled, user):
+    """The group switch: write `enabled` on every route downstream of the provider that the
+    user can change. Nothing is stored for the group. Returns how many routes changed."""
+    routes = group_routes(provider_id)
+    allowed = _writable(user, routes)
+    changed = 0
+    with transaction.atomic():
+        for route in routes:
+            if route.pk not in allowed or route.enabled == enabled:
+                continue
+            route.enabled = enabled
+            route.save(update_fields=["enabled"])
+            changed += 1
+    return changed
