@@ -88,3 +88,16 @@ def test_a_draft_does_not_turn_the_pull_task_on(provider_lotek_panthera, pull_ta
 
     pull_task.refresh_from_db()
     assert not pull_task.enabled
+
+
+def test_a_partial_save_that_leaves_enabled_alone_does_not_resume_a_paused_task(
+    provider_lotek_panthera, pull_task, destination
+):
+    arrow = _arrow(provider_lotek_panthera, destination)
+    PeriodicTask.objects.filter(pk=pull_task.pk).update(enabled=False)
+
+    arrow.notes = "renamed"
+    arrow.save(update_fields=["notes"])
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled

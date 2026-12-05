@@ -1013,7 +1013,7 @@ def test_editing_shared_settings_propagates_to_out_routes_and_keeps_rules_and_re
     )
 
     assert response.status_code == status.HTTP_200_OK, response.content
-    assert response.json() == {"changed": 2}
+    assert response.json() == {"changed": 2, "skipped": 0}
     for route in (to_p, to_m, back):
         route.refresh_from_db()
     assert to_p.configuration.data == {"token": "new", "field_mappings": {"kept": 1}}
@@ -1032,7 +1032,7 @@ def test_writing_the_same_shared_settings_again_changes_nothing(
         group_url(route.id, "settings"), {"settings": {"token": "x"}}, format="json"
     )
 
-    assert response.json() == {"changed": 0}
+    assert response.json() == {"changed": 0, "skipped": 0}
 
 
 @pytest.mark.parametrize(
@@ -1068,13 +1068,13 @@ def test_the_group_switch_writes_enabled_on_everything_downstream_and_turning_it
     off = api_client.patch(group_url(to_p.id, "enabled"), {"enabled": False}, format="json")
     assert off.status_code == status.HTTP_200_OK, off.content
     # D to M and the rest of M's routes go too, even those that are also in M's view
-    assert off.json() == {"changed": 3}
+    assert off.json() == {"changed": 3, "skipped": 0}
     assert not Route.objects.filter(pk__in=group, enabled=True).exists()
     assert Route.objects.get(pk=unrelated.pk).enabled is True
     assert Route.objects.get(pk=sends_to_d.pk).enabled is True
 
     on = api_client.patch(group_url(to_p.id, "enabled"), {"enabled": True}, format="json")
-    assert on.json() == {"changed": 4}
+    assert on.json() == {"changed": 4, "skipped": 0}
     assert not Route.objects.filter(pk__in=group, enabled=False).exists()
 
 
@@ -1087,7 +1087,7 @@ def test_the_group_switch_stops_at_a_cycle(
 
     response = api_client.patch(group_url(routes[0].id, "enabled"), {"enabled": False}, format="json")
 
-    assert response.json() == {"changed": 3}
+    assert response.json() == {"changed": 3, "skipped": 0}
 
 
 def test_the_group_of_a_return_route_is_the_group_of_the_original_provider(
@@ -1101,7 +1101,7 @@ def test_the_group_of_a_return_route_is_the_group_of_the_original_provider(
 
     response = api_client.patch(group_url(back.id, "enabled"), {"enabled": False}, format="json")
 
-    assert response.json() == {"changed": 3}
+    assert response.json() == {"changed": 3, "skipped": 0}
 
 
 def test_the_group_switch_skips_routes_of_organizations_the_user_does_not_administer(
@@ -1114,7 +1114,7 @@ def test_the_group_switch_skips_routes_of_organizations_the_user_does_not_admini
 
     response = api_client.patch(group_url(mine.id, "enabled"), {"enabled": False}, format="json")
 
-    assert response.json() == {"changed": 1}
+    assert response.json() == {"changed": 1, "skipped": 1}
     assert Route.objects.get(pk=visible_but_not_theirs.pk).enabled is True
 
 
@@ -1156,3 +1156,39 @@ def test_group_writes_need_an_admin_of_the_providers_organization(
         for action, body in (("enabled", {"enabled": True}), ("settings", {"settings": {}})):
             response = api_client.patch(group_url(route.id, action), body, format="json")
             assert response.status_code == expected, (user, action, response.content)
+
+
+def test_group_settings_never_write_into_a_configuration_another_provider_uses(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    from integrations.models import RouteConfiguration
+
+    p1, p2, d = (make_node(organization) for _ in range(3))
+    shared = RouteConfiguration.objects.create(name="shared", data={"timeout": 5})
+    mine = make_arrow(p1, d, configuration=shared)
+    theirs = make_arrow(p2, d, configuration=shared)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.patch(
+        group_url(mine.id, "settings"), {"settings": {"timeout": 9}}, format="json"
+    )
+
+    assert response.status_code == status.HTTP_200_OK, response.content
+    mine.refresh_from_db()
+    theirs.refresh_from_db()
+    assert mine.configuration.data == {"timeout": 9}
+    assert theirs.configuration_id == shared.pk
+    assert RouteConfiguration.objects.get(pk=shared.pk).data == {"timeout": 5}
+
+
+def test_an_unmigrated_route_cannot_be_switched_off(api_client, org_admin_user, organization, make_node):
+    p, d = make_node(organization), make_node(organization)
+    legacy = Route.objects.create(owner=organization, name="legacy")
+    legacy.data_providers.add(p)
+    legacy.destinations.add(d)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.patch(routes_url(legacy.id), {"enabled": False}, format="json")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content
+    assert "enabled" in response.json()

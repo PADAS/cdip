@@ -13,6 +13,7 @@ from core.models import UUIDAbstractModel, TimestampedModel
 from django_celery_beat.models import IntervalSchedule, PeriodicTask
 from django.db import models, transaction, IntegrityError
 from django.db.models import Q, Subquery
+from integrations.legacy_routes import live_legacy
 from django.conf import settings
 from django.contrib.auth import get_user_model
 
@@ -272,7 +273,7 @@ class ProvidersManager(models.Manager):
     def get_queryset(self):
         # Return integrations being used as a provider in any connection
         return super().get_queryset().filter(
-            Q(routing_rules_by_provider__isnull=False)
+            live_legacy("routing_rules_by_provider")
             | Q(routes_out__destination__isnull=False)
         ).distinct()
 

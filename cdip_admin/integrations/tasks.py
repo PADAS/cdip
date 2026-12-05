@@ -14,6 +14,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from django.conf import settings
 from django.db.models import Q
+from integrations.legacy_routes import live_legacy
 
 from integrations.utils import build_mb_tag_id, send_message_to_gcp_pubsub, convert_legacy_topic_name
 from activity_log.models import ActivityLog
@@ -196,7 +197,7 @@ def build_and_save_permissions_json(config, usernames, gundi_version, mode="upda
         logger.info(f' -- {mode.capitalize()} v2 permissions set for config ID {str(config.id)}... --')
         Source = apps.get_model("integrations", "Source")
         sources = Source.objects.filter(
-            Q(integration__routing_rules_by_provider__destinations__id=config.integration.id)
+            live_legacy("integration__routing_rules_by_provider", destinations__id=config.integration.id)
             | Q(integration__routes_out__destination_id=config.integration.id)
         ).order_by("external_id").distinct("external_id")
 

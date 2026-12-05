@@ -1719,6 +1719,11 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
                 "This route has not been migrated: use data_providers and destinations."
             )
         if legacy_input or (instance is not None and not instance.is_graph_row):
+            # routing ignores `enabled` on an unmigrated route: storing False would only mislead
+            if attrs.get("enabled") is False:
+                raise drf_exceptions.ValidationError(
+                    {"enabled": "This route has not been migrated and cannot be switched off."}
+                )
             return attrs
 
         provider = attrs["provider"] if "provider" in attrs else getattr(instance, "provider", None)
@@ -1921,10 +1926,19 @@ class RouteRetrieveFullSerializer(serializers.ModelSerializer):
         )
 
     def get_data_providers(self, obj):
-        return IntegrationSummarySerializer(instance=obj.effective_providers(), many=True).data
+        # a graph row already holds its provider (the views select_related it): no query per route
+        if obj.is_graph_row:
+            instance = [obj.provider] if obj.provider_id else []
+        else:
+            instance = obj.effective_providers()
+        return IntegrationSummarySerializer(instance=instance, many=True).data
 
     def get_destinations(self, obj):
-        return IntegrationSummarySerializer(instance=obj.effective_destinations(), many=True).data
+        if obj.is_graph_row:
+            instance = [obj.destination] if obj.destination_id else []
+        else:
+            instance = obj.effective_destinations()
+        return IntegrationSummarySerializer(instance=instance, many=True).data
 
     def get_return_of(self, obj):
         # The views annotate it; a freshly saved instance (create, update) does not carry it.

@@ -77,9 +77,23 @@ def _sync_pull_tasks(integration):
             task.save()
 
 
+def pause_idle_pull_tasks(integration_ids):
+    """Pause the pull tasks of providers that no longer have routing rules. Never resumes one."""
+    for integration in Integration.objects.filter(pk__in=set(integration_ids)):
+        if not integration.routing_rules.exists():
+            for config in integration.periodic_pull_action_configurations:
+                task = config.periodic_task
+                if task and task.enabled:
+                    task.enabled = False
+                    task.save()
+
+
 @receiver(post_save, sender=Route)
-def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, **kwargs):
+def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, update_fields=None, **kwargs):
     if raw or not instance.provider_id:
+        return
+    # a partial save that leaves the pair and `enabled` alone must not undo a task an admin paused
+    if update_fields is not None and not {"enabled", "provider", "destination"} & set(update_fields):
         return
     _sync_pull_tasks(Integration.objects.get(pk=instance.provider_id))
 

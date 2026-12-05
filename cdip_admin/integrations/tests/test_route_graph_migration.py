@@ -542,3 +542,83 @@ def test_drafts_keep_the_age_of_their_legacy_route(
     migrate()
 
     assert Route.objects.filter(provider=p2).get().created_at == when
+
+
+# --- review fixes -------------------------------------------------------------
+
+
+@pytest.fixture
+def pull_task(provider_lotek_panthera, lotek_action_auth, lotek_action_pull_positions):
+    from django_celery_beat.models import PeriodicTask
+
+    RouteProvider.objects.filter(integration=provider_lotek_panthera).delete()
+    return PeriodicTask.objects.get(task="integrations.tasks.run_integration")
+
+
+def _set_task(task, enabled):
+    type(task).objects.filter(pk=task.pk).update(enabled=enabled)
+    task.refresh_from_db()
+
+
+def test_a_superseded_legacy_route_no_longer_connects_its_provider_to_a_destination(
+    make_provider, make_destination, make_route
+):
+    from integrations.filters import ConnectionFilter
+
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    hyper = make_route([provider], [d1, d2])
+    set_default(provider, hyper)
+    migrate()
+    hyper.refresh_from_db()
+    assert hyper.superseded and RouteDestination.objects.filter(route=hyper).count() == 2
+
+    def providers_of(destination):
+        return ConnectionFilter(
+            data={"destination_id": str(destination.pk)}, queryset=Integration.objects.all()
+        ).qs
+
+    assert provider in providers_of(d1)
+    arrow(provider, d1).delete()
+    assert provider not in providers_of(d1)
+    assert provider in providers_of(d2)
+
+
+def test_rollback_keeps_the_pull_task_of_a_provider_that_still_has_routes(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    d1, d2 = make_destination(), make_destination()
+    set_default(provider_lotek_panthera, make_route([provider_lotek_panthera], [d1, d2]))
+    migrate()
+    _set_task(pull_task, True)
+
+    route_graph.rollback()
+
+    pull_task.refresh_from_db()
+    assert pull_task.enabled
+
+
+def test_migrating_a_provider_whose_pairs_all_come_out_disabled_pauses_its_pull_task(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    make_route([provider_lotek_panthera], [make_destination()])
+    _set_task(pull_task, True)
+
+    migrate()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_rollback_command_refuses_when_arrows_were_made_after_the_migration_unless_forced(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    Route.objects.create(owner=provider.owner, name="new", provider=provider, destination=d2)
+
+    with pytest.raises(CommandError, match="--force"):
+        call_command("migrate_routes_to_pairs", "--rollback", stdout=io.StringIO())
+
+    call_command("migrate_routes_to_pairs", "--rollback", "--force", stdout=io.StringIO())
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()

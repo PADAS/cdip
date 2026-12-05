@@ -576,7 +576,7 @@ class RoutesView(viewsets.ModelViewSet):
         page = paginator.paginate_queryset(groups, request, view=self)
         order = {group_id: index for index, group_id in enumerate(page)}
         routes = sorted(
-            rows.filter(group_id__in=order.keys()).select_related("provider", "destination"),
+            rows.filter(group_id__in=order.keys()).select_related("provider", "destination", "configuration"),
             key=lambda r: (order[r.group_id], r.created_at, r.pk),
         )
         data = self.get_serializer(routes, many=True).data
@@ -607,7 +607,7 @@ class RoutesView(viewsets.ModelViewSet):
         annotated = {
             r.pk: r
             for r in self.get_queryset().filter(pk__in=[r.pk for r in arrows]).select_related(
-                "provider", "destination"
+                "provider", "destination", "configuration"
             )
         }
         # The return flag of routes the user cannot see still decides what `include_returns`
@@ -663,7 +663,8 @@ class RoutesView(viewsets.ModelViewSet):
         if not isinstance(enabled, bool):
             raise drf_exceptions.ValidationError({"enabled": "true or false is required."})
         provider_id = self._group_provider_id()
-        return Response({"changed": provider_views.set_group_enabled(provider_id, enabled, request.user)})
+        changed, skipped = provider_views.set_group_enabled(provider_id, enabled, request.user)
+        return Response({"changed": changed, "skipped": skipped})
 
     @action(detail=True, methods=["patch"], url_path="group/settings", url_name="group-settings")
     def edit_group_settings(self, request, pk=None):
@@ -677,7 +678,8 @@ class RoutesView(viewsets.ModelViewSet):
                 {"settings": f"{', '.join(sorted(rules))} is a rule of one route, not a shared setting."}
             )
         provider_id = self._group_provider_id()
-        return Response({"changed": provider_views.apply_shared_settings(provider_id, settings, request.user)})
+        changed, skipped = provider_views.apply_shared_settings(provider_id, settings, request.user)
+        return Response({"changed": changed, "skipped": skipped})
 
     @action(detail=True, methods=["delete"], url_path="configuration")
     def delete_configuration(self, request, pk: str | None = None) -> Response:

@@ -289,6 +289,19 @@ def apply_plan(plan: Plan):
     reused = {p.reuse_route_id for p in plan.pairs if p.reuse_route_id}
     reused |= {d.route_id for d in plan.drafts if d.reuse}
     Route.objects.filter(pk__in=source_ids - reused).update(superseded=True)
+    # `update` sends no signal: a provider whose pairs all migrated disabled no longer delivers
+    from integrations.signals import pause_idle_pull_tasks
+
+    pause_idle_pull_tasks(
+        RouteProvider.objects.filter(route_id__in=source_ids).values_list("integration_id", flat=True)
+    )
+
+
+def arrows_created_since_migration():
+    """Arrows with no legacy route behind them: made through the API after the migration."""
+    return Route.objects.filter(
+        provider__isnull=False, destination__isnull=False, legacy_route_id__isnull=True
+    ).count()
 
 
 @transaction.atomic
@@ -301,15 +314,19 @@ def rollback():
         for r in arrows
         if r.configuration_id and r.configuration_id != r.legacy_configuration_id
     }
+    # restore the legacy rows before deleting arrows: each delete re-syncs the provider's
+    # pull tasks, which must already see the restored routing rules
+    created = [r for r in arrows if r.legacy_route_id != r.pk]
     for route in arrows:
         if route.legacy_route_id != route.pk:
-            route.delete()
             continue
         route.configuration_id = route.legacy_configuration_id
         route.provider = route.destination = None
         route.enabled = True
         route.legacy_route_id = route.legacy_configuration = None
         route.save()
+    for route in created:
+        route.delete()
     RouteConfiguration.objects.filter(pk__in=made_by_migration).delete()
 
 

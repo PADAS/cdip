@@ -151,34 +151,60 @@ def group_routes(provider_id):
 
 def apply_shared_settings(provider_id, settings, user):
     """Write `settings` as the shared settings of every out-route of the provider the user
-    can edit, keeping each route's rules. Returns how many routes changed."""
+    can edit, keeping each route's rules. Returns (changed, skipped): the routes written and the
+    routes left alone because the user cannot edit them.
+
+    A configuration that a route outside this write also uses (another provider, or a route
+    of an organization the user cannot edit) is copied first, so the write never reaches it."""
     originals = list(provider_originals(provider_id))
     writable = _writable(user, originals)
     changed = 0
+    copies = {}
     with transaction.atomic():
         for route in originals:
             if route.pk not in writable:
                 continue
-            current = (route.configuration.data if route.configuration else None) or {}
-            data = {k: v for k, v in current.items() if k in RULE_KEYS}
-            data.update(settings)
             if route.configuration is None:
                 if not settings:
                     continue
-                route.configuration = RouteConfiguration.objects.create(data=data)
+                route.configuration = RouteConfiguration.objects.create(data=dict(settings))
+                route.save(update_fields=["configuration"])
+                changed += 1
+                continue
+            # lock the row so a concurrent edit of field_mappings is not overwritten
+            configuration = RouteConfiguration.objects.select_for_update().get(
+                pk=route.configuration_id
+            )
+            current = configuration.data or {}
+            data = {k: v for k, v in current.items() if k in RULE_KEYS}
+            data.update(settings)
+            shared_outside = (
+                Route.objects.filter(configuration_id=configuration.pk)
+                .exclude(pk__in=writable)
+                .exists()
+            )
+            if shared_outside:
+                if current == data:
+                    continue
+                if configuration.pk not in copies:
+                    copies[configuration.pk] = RouteConfiguration.objects.create(
+                        name=configuration.name, data=data
+                    )
+                route.configuration = copies[configuration.pk]
                 route.save(update_fields=["configuration"])
             elif current != data:
-                route.configuration.data = data
-                route.configuration.save()
+                configuration.data = data
+                configuration.save()
             else:
                 continue
             changed += 1
-    return changed
+    return changed, len(originals) - len(writable)
 
 
 def set_group_enabled(provider_id, enabled, user):
     """The group switch: write `enabled` on every route downstream of the provider that the
-    user can change. Nothing is stored for the group. Returns how many routes changed."""
+    user can change. Nothing is stored for the group. Returns (changed, skipped): the routes
+    written and the routes left alone because the user cannot change them."""
     routes = group_routes(provider_id)
     allowed = _writable(user, routes)
     changed = 0
@@ -189,4 +215,4 @@ def set_group_enabled(provider_id, enabled, user):
             route.enabled = enabled
             route.save(update_fields=["enabled"])
             changed += 1
-    return changed
+    return changed, len(routes) - len(allowed)
