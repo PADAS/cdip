@@ -1,0 +1,624 @@
+"""Migration of hyperedge routes to one-arrow routes (spec: route-graph POC proposal).
+
+Setup bypasses signals (bulk_create / QuerySet.update) so each test starts from
+exactly the legacy state it describes.
+"""
+import io
+import uuid
+
+import pytest
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import IntegrityError, transaction
+
+from integrations import route_graph
+from integrations.models import (
+    Integration,
+    Route,
+    RouteConfiguration,
+    RouteDestination,
+    RouteProvider,
+    Source,
+    SourceFilter,
+)
+
+pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def make_provider(organization, integration_type_lotek):
+    def _make(name="Provider"):
+        return Integration.objects.create(
+            type=integration_type_lotek,
+            owner=organization,
+            name=f"{name} {uuid.uuid4().hex[:6]}",
+            base_url="https://api.test.lotek.com",
+        )
+
+    return _make
+
+
+@pytest.fixture
+def make_destination(organization, integration_type_er):
+    def _make(name="ER Site"):
+        return Integration.objects.create(
+            type=integration_type_er,
+            owner=organization,
+            name=f"{name} {uuid.uuid4().hex[:6]}",
+            base_url=f"https://{uuid.uuid4().hex[:8]}.pamdas.org",
+        )
+
+    return _make
+
+
+def mappings(provider, *destinations, action="obv", default="x"):
+    return {
+        "field_mappings": {
+            str(provider.pk): {
+                action: {str(d.pk): {"default": default} for d in destinations}
+            }
+        }
+    }
+
+
+@pytest.fixture
+def make_route(organization):
+    def _make(providers=(), destinations=(), data=None, name="Route"):
+        configuration = (
+            RouteConfiguration.objects.create(name="cfg", data=data)
+            if data is not None
+            else None
+        )
+        route = Route.objects.create(
+            owner=organization,
+            name=f"{name} {uuid.uuid4().hex[:6]}",
+            configuration=configuration,
+        )
+        RouteProvider.objects.bulk_create(
+            [RouteProvider(integration=p, route=route) for p in providers]
+        )
+        RouteDestination.objects.bulk_create(
+            [RouteDestination(integration=d, route=route) for d in destinations]
+        )
+        return route
+
+    return _make
+
+
+def set_default(provider, route):
+    Integration.objects.filter(pk=provider.pk).update(default_route=route)
+
+
+def arrow(provider, destination):
+    return Route.objects.get(provider=provider, destination=destination)
+
+
+def migrate():
+    route_graph.apply_plan(route_graph.build_plan())
+
+
+# --- trim_configuration -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        (None, {}),
+        ({}, {}),
+        ({"other": 1}, {"other": 1}),
+        ({"field_mappings": None}, {"field_mappings": None}),
+        ({"field_mappings": {}}, {"field_mappings": {}}),
+    ],
+)
+def test_trim_keeps_data_without_usable_mappings(data, expected):
+    assert route_graph.trim_configuration(data, "p", "d") == expected
+
+
+def test_trim_keeps_only_the_pair_and_every_other_key():
+    data = {
+        "keep": True,
+        "field_mappings": {
+            "p": {"obv": {"d": {"default": 1}, "other": {"default": 2}}},
+            "other-provider": {"obv": {"d": {"default": 3}}},
+        },
+    }
+
+    assert route_graph.trim_configuration(data, "p", "d") == {
+        "keep": True,
+        "field_mappings": {"p": {"obv": {"d": {"default": 1}}}},
+    }
+
+
+# --- planning and applying ----------------------------------------------------
+
+
+def test_single_arrow_route_keeps_its_row_and_gets_its_own_configuration(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    route = make_route(
+        [provider], [destination], data=mappings(provider, destination)
+    )
+    set_default(provider, route)
+    original_configuration = route.configuration
+
+    migrate()
+
+    migrated = arrow(provider, destination)
+    assert migrated.pk == route.pk
+    assert migrated.enabled is True
+    assert migrated.legacy_route_id == route.pk
+    assert migrated.legacy_configuration == original_configuration
+    assert migrated.configuration.pk != original_configuration.pk
+    assert migrated.configuration.data == original_configuration.data
+
+
+def test_one_to_many_route_becomes_one_arrow_per_destination_with_trimmed_configuration(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    route = make_route([provider], [d1, d2], data=mappings(provider, d1, d2))
+    set_default(provider, route)
+
+    migrate()
+
+    first, second = arrow(provider, d1), arrow(provider, d2)
+    assert first.pk != route.pk and second.pk != route.pk
+    assert first.enabled and second.enabled
+    assert first.configuration.data == mappings(provider, d1)
+    assert second.configuration.data == mappings(provider, d2)
+    route.refresh_from_db()
+    assert route.provider is None, "the legacy hyperedge row is left as it was"
+    assert route_graph.validate().ok
+
+
+def test_many_to_one_route_gives_each_provider_its_own_arrow(
+    make_provider, make_destination, make_route
+):
+    p1, p2, destination = make_provider(), make_provider(), make_destination()
+    route = make_route([p1, p2], [destination], data=mappings(p1, destination))
+    set_default(p1, route)
+    set_default(p2, route)
+
+    migrate()
+
+    assert arrow(p1, destination).configuration.data == mappings(p1, destination)
+    assert arrow(p2, destination).configuration.data == {"field_mappings": {}}
+    assert route_graph.validate().ok
+
+
+def test_colliding_pair_merges_into_one_arrow_with_the_default_configuration(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    default = make_route(
+        [provider], [d1, d2], data=mappings(provider, d1, d2, default="from-default")
+    )
+    other = make_route(
+        [provider], [d1], data=mappings(provider, d1, default="from-other")
+    )
+    set_default(provider, default)
+
+    plan = route_graph.build_plan()
+    apply = route_graph.apply_plan
+    apply(plan)
+
+    merged = arrow(provider, d1)
+    assert merged.enabled
+    assert merged.configuration.data == mappings(provider, d1, default="from-default")
+    other.refresh_from_db()
+    assert other.provider is None
+    assert Route.objects.filter(provider=provider).count() == 2
+    collision = next(p for p in plan.pairs if p.destination_id == str(d1.pk))
+    assert collision.merged_route_ids == [str(other.pk)]
+    assert route_graph.validate().ok
+
+
+def test_pair_only_in_a_non_default_route_migrates_disabled_and_is_an_expected_exception(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    default = make_route([provider], [d1], data=mappings(provider, d1))
+    non_default = make_route([provider], [d2])
+    set_default(provider, default)
+
+    migrate()
+
+    assert arrow(provider, d1).enabled
+    assert arrow(provider, d2).enabled is False
+    result = route_graph.validate()
+    assert result.ok
+    assert result.expected_disabled == [(str(provider.pk), str(d2.pk))]
+
+
+def test_provider_without_default_route_migrates_disabled(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    make_route([provider], [destination])
+
+    migrate()
+
+    assert arrow(provider, destination).enabled is False
+    assert route_graph.validate().ok
+
+
+def test_routes_missing_a_node_become_disabled_drafts_that_keep_their_row_and_configuration(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    no_destination = make_route([provider], [], data={"a": 1})
+    no_provider = make_route([], [destination])
+    empty = make_route([], [])
+
+    plan = route_graph.build_plan()
+    route_graph.apply_plan(plan)
+
+    assert plan.unmigrated == {}
+    assert plan.counts()["drafts"] == 3
+    no_destination.refresh_from_db()
+    assert (no_destination.provider, no_destination.destination) == (provider, None)
+    assert no_destination.configuration.data == {"a": 1}
+    no_provider.refresh_from_db()
+    assert (no_provider.provider, no_provider.destination) == (None, destination)
+    empty.refresh_from_db()
+    assert empty.enabled is False and empty.legacy_route_id == empty.pk
+    assert Route.objects.filter(enabled=False).count() == 3
+
+
+def test_a_route_with_several_providers_and_no_destination_gives_each_its_own_draft(
+    make_provider, make_route
+):
+    p1, p2 = make_provider(), make_provider()
+    route = make_route([p1, p2], [], data={"a": 1})
+
+    migrate()
+
+    drafts = Route.objects.filter(legacy_route_id=route.pk)
+    assert sorted(str(d.provider_id) for d in drafts) == sorted([str(p1.pk), str(p2.pk)])
+    assert all(d.destination_id is None and not d.enabled for d in drafts)
+    assert drafts.exclude(pk=route.pk).get().configuration.data == {"a": 1}
+
+
+def test_drafts_do_not_deliver_and_do_not_fail_validation(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    make_route([provider], [])
+
+    migrate()
+
+    assert route_graph.validate().ok
+    assert list(route_graph.arrow_deliveries(provider.pk)) == [str(destination.pk)]
+
+
+def test_a_route_whose_provider_is_also_its_destination_is_not_an_arrow(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    route = make_route([provider], [provider, destination])
+    set_default(provider, route)
+
+    plan = route_graph.build_plan()
+
+    assert [p.destination_id for p in plan.pairs] == [str(destination.pk)]
+    assert plan.unmigrated[str(route.pk)] == "provider_is_destination"
+
+
+def test_filters_follow_their_destination_when_a_route_is_split(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    route = make_route([provider], [d1, d2])
+    set_default(provider, route)
+    source = Source.objects.create(integration=provider, external_id="collar-1")
+    legacy = SourceFilter.objects.create(
+        type="list", mode="blacklist", routing_rule=route, destination=d1
+    )
+    legacy.sources.add(source)
+    legacy.covered_providers.add(provider)
+
+    migrate()
+
+    copied = SourceFilter.objects.get(routing_rule=arrow(provider, d1))
+    assert copied.destination == d1 and copied.mode == "blacklist"
+    assert list(copied.sources.all()) == [source]
+    assert list(copied.covered_providers.all()) == [provider]
+    assert not SourceFilter.objects.filter(routing_rule=arrow(provider, d2)).exists()
+    assert route_graph.validate().ok
+
+
+def test_applying_twice_is_refused(make_provider, make_destination, make_route):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    migrate()
+
+    with pytest.raises(RuntimeError):
+        migrate()
+
+
+# --- rollback -----------------------------------------------------------------
+
+
+def test_rollback_restores_legacy_rows_and_removes_what_the_migration_created(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    single = make_route([provider], [d1], data=mappings(provider, d1))
+    hyper = make_route([provider], [d1, d2], data=mappings(provider, d1, d2))
+    set_default(provider, hyper)
+    make_route([provider, d1], [], data={"a": 1})
+    routes_before = set(Route.objects.values_list("pk", flat=True))
+    configurations_before = set(RouteConfiguration.objects.values_list("pk", flat=True))
+    single_configuration = single.configuration_id
+
+    migrate()
+    assert Route.objects.count() > len(routes_before)
+    route_graph.rollback()
+
+    assert set(Route.objects.values_list("pk", flat=True)) == routes_before
+    assert set(RouteConfiguration.objects.values_list("pk", flat=True)) == configurations_before
+    single.refresh_from_db()
+    assert single.configuration_id == single_configuration
+    assert single.provider is None and single.legacy_route_id is None
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+
+
+# --- validation ---------------------------------------------------------------
+
+
+def test_validation_reports_an_arrow_that_no_longer_matches(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(
+        provider,
+        make_route([provider], [destination], data=mappings(provider, destination)),
+    )
+    migrate()
+    migrated = arrow(provider, destination)
+    RouteConfiguration.objects.filter(pk=migrated.configuration_id).update(
+        data=mappings(provider, destination, default="tampered")
+    )
+
+    result = route_graph.validate()
+
+    assert not result.ok
+    assert result.differing == [(str(provider.pk), str(destination.pk))]
+
+
+def test_validation_reports_a_pair_that_stopped_delivering(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    migrate()
+    Route.objects.filter(provider=provider).update(destination=None)
+
+    result = route_graph.validate()
+
+    assert result.missing == [(str(provider.pk), str(destination.pk))]
+
+
+# --- constraints --------------------------------------------------------------
+
+
+def test_the_same_pair_cannot_exist_twice(
+    organization, make_provider, make_destination
+):
+    provider, destination = make_provider(), make_destination()
+    Route.objects.create(
+        owner=organization, name="a", provider=provider, destination=destination
+    )
+
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Route.objects.create(
+            owner=organization, name="b", provider=provider, destination=destination
+        )
+
+
+def test_a_route_cannot_point_an_integration_at_itself(organization, make_provider):
+    provider = make_provider()
+
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Route.objects.create(
+            owner=organization, name="loop", provider=provider, destination=provider
+        )
+
+
+def test_legacy_routes_with_no_pair_do_not_collide_with_each_other(organization):
+    Route.objects.create(owner=organization, name="a")
+    Route.objects.create(owner=organization, name="b")
+
+    assert Route.objects.filter(provider__isnull=True).count() == 2
+
+
+# --- commands -----------------------------------------------------------------
+
+
+def test_dry_run_writes_nothing_and_apply_then_validate_passes(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    out = io.StringIO()
+
+    call_command("migrate_routes_to_pairs", stdout=out)
+    assert "Dry run" in out.getvalue()
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+
+    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    out = io.StringIO()
+    call_command("validate_route_migration", stdout=out)
+    assert "differing: 0" in out.getvalue()
+
+
+def test_validate_command_fails_when_arrows_do_not_match(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    Route.objects.filter(provider=provider).update(destination=None)
+
+    with pytest.raises(CommandError):
+        call_command("validate_route_migration", stdout=io.StringIO())
+
+
+def test_rollback_command_restores_the_legacy_state(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+
+    call_command("migrate_routes_to_pairs", "--rollback", stdout=io.StringIO())
+
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+
+
+# --- age of migrated rows -----------------------------------------------------
+
+
+def test_new_arrows_keep_the_age_of_the_legacy_route_so_return_of_survives_migration(
+    make_provider, make_destination, make_route
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from integrations import provider_views
+
+    a, b, c = make_provider(), make_provider(), make_destination()
+    # old: A sends to B and C (split into two new rows); newer: B sends back to A
+    out = make_route([a], [b, c], data=mappings(a, b, c))
+    back = make_route([b], [a], data=mappings(b, a))
+    now = timezone.now()
+    Route.objects.filter(pk=out.pk).update(created_at=now - timedelta(days=30))
+    Route.objects.filter(pk=back.pk).update(created_at=now - timedelta(days=10))
+
+    migrate()
+
+    assert arrow(a, b).created_at == now - timedelta(days=30)
+    assert arrow(a, c).created_at == now - timedelta(days=30)
+    assert arrow(b, a).created_at == now - timedelta(days=10)
+    assert provider_views.return_of(arrow(a, b)) is None
+    assert provider_views.return_of(arrow(b, a)) == arrow(a, b).pk
+
+
+def test_a_merged_pair_takes_the_oldest_claiming_route_age(
+    make_provider, make_destination, make_route
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    default = make_route([provider], [d1, d2], data=mappings(provider, d1, d2))
+    other = make_route([provider], [d1], data=mappings(provider, d1))
+    set_default(provider, default)
+    now = timezone.now()
+    Route.objects.filter(pk=default.pk).update(created_at=now - timedelta(days=5))
+    Route.objects.filter(pk=other.pk).update(created_at=now - timedelta(days=50))
+
+    migrate()
+
+    assert arrow(provider, d1).created_at == now - timedelta(days=50)
+
+
+def test_drafts_keep_the_age_of_their_legacy_route(
+    make_provider, make_destination, make_route
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    p1, p2 = make_provider(), make_provider()
+    route = make_route([p1, p2], [])
+    when = timezone.now() - timedelta(days=20)
+    Route.objects.filter(pk=route.pk).update(created_at=when)
+
+    migrate()
+
+    assert Route.objects.filter(provider=p2).get().created_at == when
+
+
+# --- review fixes -------------------------------------------------------------
+
+
+@pytest.fixture
+def pull_task(provider_lotek_panthera, lotek_action_auth, lotek_action_pull_positions):
+    from django_celery_beat.models import PeriodicTask
+
+    RouteProvider.objects.filter(integration=provider_lotek_panthera).delete()
+    return PeriodicTask.objects.get(task="integrations.tasks.run_integration")
+
+
+def _set_task(task, enabled):
+    type(task).objects.filter(pk=task.pk).update(enabled=enabled)
+    task.refresh_from_db()
+
+
+def test_a_superseded_legacy_route_no_longer_connects_its_provider_to_a_destination(
+    make_provider, make_destination, make_route
+):
+    from integrations.filters import ConnectionFilter
+
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    hyper = make_route([provider], [d1, d2])
+    set_default(provider, hyper)
+    migrate()
+    hyper.refresh_from_db()
+    assert hyper.superseded and RouteDestination.objects.filter(route=hyper).count() == 2
+
+    def providers_of(destination):
+        return ConnectionFilter(
+            data={"destination_id": str(destination.pk)}, queryset=Integration.objects.all()
+        ).qs
+
+    assert provider in providers_of(d1)
+    arrow(provider, d1).delete()
+    assert provider not in providers_of(d1)
+    assert provider in providers_of(d2)
+
+
+def test_rollback_keeps_the_pull_task_of_a_provider_that_still_has_routes(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    d1, d2 = make_destination(), make_destination()
+    set_default(provider_lotek_panthera, make_route([provider_lotek_panthera], [d1, d2]))
+    migrate()
+    _set_task(pull_task, True)
+
+    route_graph.rollback()
+
+    pull_task.refresh_from_db()
+    assert pull_task.enabled
+
+
+def test_migrating_a_provider_whose_pairs_all_come_out_disabled_pauses_its_pull_task(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    make_route([provider_lotek_panthera], [make_destination()])
+    _set_task(pull_task, True)
+
+    migrate()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_rollback_command_refuses_when_arrows_were_made_after_the_migration_unless_forced(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    Route.objects.create(owner=provider.owner, name="new", provider=provider, destination=d2)
+
+    with pytest.raises(CommandError, match="--force"):
+        call_command("migrate_routes_to_pairs", "--rollback", stdout=io.StringIO())
+
+    call_command("migrate_routes_to_pairs", "--rollback", "--force", stdout=io.StringIO())
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()

@@ -38,3 +38,23 @@ class FilterSourcesPagination(ProxyPagination):
         "page": _FilterSourcesPageNumber,
         "cursor": _FilterSourcesCursor,
     }
+
+
+class _ProviderViewsLimitOffset(LimitOffsetPagination):
+    default_limit = 20
+
+
+class _ProviderViewsPageNumber(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+
+
+class ProviderViewsPagination(ProxyPagination):
+    """The provider list keeps the house ``?pager=`` choice, without the cursor pager: the
+    list is ordered by the ``ordering`` parameter, which a cursor would override."""
+
+    default_pager = _ProviderViewsLimitOffset
+    pager_mapping = {
+        "limit": _ProviderViewsLimitOffset,
+        "page": _ProviderViewsPageNumber,
+    }

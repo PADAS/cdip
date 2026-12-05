@@ -1,0 +1,456 @@
+"""Migrate hyperedge routes (M2M providers x destinations) into one-arrow routes.
+
+POC for the route-graph proposal: every arrow is a Route with `provider` and
+`destination` set. The M2M tables and `Integration.default_route` are left as they
+are, so `rollback` can put every legacy row back, and `validate` can compare what
+routing delivers today (union of the provider's destinations, configuration and
+filters of its default route) with what the arrows deliver.
+"""
+import copy
+import json
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from django.db import transaction
+
+from integrations.models import (
+    Integration,
+    Route,
+    RouteConfiguration,
+    RouteDestination,
+    RouteProvider,
+    SourceFilter,
+)
+
+Pair = Tuple[str, str]
+
+
+@dataclass
+class PairPlan:
+    provider_id: str
+    destination_id: str
+    route_ids: List[str]  # legacy routes that contain the pair, oldest first
+    config_route_id: str  # the legacy route whose configuration and filters apply
+    enabled: bool
+    reason: str  # default | non_default_only | no_default_route
+    reuse_route_id: Optional[str] = None  # a 1x1 legacy row that becomes the arrow
+    merged_route_ids: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DraftPlan:
+    """A route still missing its provider or its destination. It is kept, disabled,
+    so the user can finish configuring it; routing and the neighborhood walk ignore it."""
+
+    route_id: str  # legacy route it comes from
+    provider_id: Optional[str]
+    destination_id: Optional[str]
+    reuse: bool  # the legacy row becomes the draft; otherwise a copy is created
+
+
+@dataclass
+class Plan:
+    pairs: List[PairPlan] = field(default_factory=list)
+    drafts: List[DraftPlan] = field(default_factory=list)
+    unmigrated: Dict[str, str] = field(default_factory=dict)  # route id -> reason
+
+    def counts(self):
+        return {
+            "arrows": len(self.pairs),
+            "reused_rows": sum(1 for p in self.pairs if p.reuse_route_id),
+            "new_rows": sum(1 for p in self.pairs if not p.reuse_route_id),
+            "disabled": sum(1 for p in self.pairs if not p.enabled),
+            "collisions": sum(1 for p in self.pairs if len(p.route_ids) > 1),
+            "drafts": len(self.drafts),
+            "unmigrated": len(self.unmigrated),
+        }
+
+
+def trim_configuration(data, provider_id, destination_id):
+    """`data` with field_mappings cut down to the single (provider, destination)
+    pair; every other key is kept as it is."""
+    data = copy.deepcopy(data or {})
+    mappings = data.get("field_mappings")
+    if not isinstance(mappings, dict):
+        return data
+    trimmed = {}
+    for provider_key, actions in mappings.items():
+        if str(provider_key) != str(provider_id) or not isinstance(actions, dict):
+            continue
+        kept = {}
+        for action, destinations in actions.items():
+            if not isinstance(destinations, dict):
+                continue
+            for destination_key, rule in destinations.items():
+                if str(destination_key) == str(destination_id):
+                    kept.setdefault(action, {})[destination_key] = rule
+        if kept:
+            trimmed[provider_key] = kept
+    data["field_mappings"] = trimmed
+    return data
+
+
+def _load_legacy():
+    providers = defaultdict(list)
+    for route_id, integration_id in RouteProvider.objects.values_list(
+        "route_id", "integration_id"
+    ):
+        providers[str(route_id)].append(str(integration_id))
+    destinations = defaultdict(list)
+    for route_id, integration_id in RouteDestination.objects.values_list(
+        "route_id", "integration_id"
+    ):
+        destinations[str(route_id)].append(str(integration_id))
+    defaults = {
+        str(pk): str(route_id) if route_id else None
+        for pk, route_id in Integration.objects.values_list("pk", "default_route_id")
+    }
+    # rows an earlier run already converted carry legacy_route_id
+    routes = list(
+        Route.objects.filter(legacy_route_id__isnull=True)
+        .order_by("created_at", "pk")
+        .values_list("pk", flat=True)
+    )
+    return providers, destinations, defaults, [str(r) for r in routes]
+
+
+def _plan_drafts(plan, route_id, providers, destinations):
+    """One draft per node of the side that exists; the first one keeps the row."""
+    if providers:
+        nodes = [(p, None) for p in providers]
+    elif destinations:
+        nodes = [(None, d) for d in destinations]
+    else:
+        nodes = [(None, None)]
+    for index, (provider_id, destination_id) in enumerate(nodes):
+        plan.drafts.append(DraftPlan(route_id, provider_id, destination_id, index == 0))
+
+
+def build_plan() -> Plan:
+    providers, destinations, defaults, route_ids = _load_legacy()
+    plan = Plan()
+    routes_by_pair: Dict[Pair, List[str]] = {}
+    for route_id in route_ids:
+        route_providers = providers.get(route_id, [])
+        route_destinations = destinations.get(route_id, [])
+        if not route_providers or not route_destinations:
+            _plan_drafts(plan, route_id, route_providers, route_destinations)
+            continue
+        for provider_id in route_providers:
+            for destination_id in route_destinations:
+                if provider_id == destination_id:
+                    plan.unmigrated.setdefault(route_id, "provider_is_destination")
+                    continue
+                pair_routes = routes_by_pair.setdefault((provider_id, destination_id), [])
+                if route_id not in pair_routes:
+                    pair_routes.append(route_id)
+
+    used_rows = set()
+    for (provider_id, destination_id), pair_routes in routes_by_pair.items():
+        default_route_id = defaults.get(provider_id)
+        if default_route_id is None:
+            config_route_id, enabled, reason = pair_routes[0], False, "no_default_route"
+        elif default_route_id in pair_routes:
+            config_route_id, enabled, reason = default_route_id, True, "default"
+        else:
+            config_route_id, enabled, reason = pair_routes[0], False, "non_default_only"
+        is_single_arrow = (
+            len(providers[config_route_id]) == 1
+            and len(destinations[config_route_id]) == 1
+        )
+        reuse = config_route_id if is_single_arrow and config_route_id not in used_rows else None
+        if reuse:
+            used_rows.add(reuse)
+        plan.pairs.append(
+            PairPlan(
+                provider_id=provider_id,
+                destination_id=destination_id,
+                route_ids=pair_routes,
+                config_route_id=config_route_id,
+                enabled=enabled,
+                reason=reason,
+                reuse_route_id=reuse,
+                merged_route_ids=[r for r in pair_routes if r != config_route_id],
+            )
+        )
+    return plan
+
+
+def _copy_filters(source_route, new_route, provider, destination):
+    for legacy in SourceFilter.objects.filter(
+        routing_rule=source_route, destination=destination
+    ):
+        covered = set(legacy.covered_providers.values_list("pk", flat=True))
+        if covered and provider.pk not in covered:
+            continue
+        sources = list(legacy.sources.filter(integration=provider))
+        copied = SourceFilter.objects.create(
+            type=legacy.type,
+            mode=legacy.mode,
+            order_number=legacy.order_number,
+            name=legacy.name,
+            description=legacy.description,
+            selector=copy.deepcopy(legacy.selector),
+            routing_rule=new_route,
+            destination=destination,
+            include_default_source=legacy.include_default_source,
+            enabled=legacy.enabled,
+        )
+        copied.sources.set(sources)
+        copied.covered_providers.set([provider])
+
+
+def _keep_age(route, created_at):
+    # created_at is auto_now_add, so it can only be set with an UPDATE
+    Route.objects.filter(pk=route.pk).update(created_at=created_at)
+
+
+@transaction.atomic
+def apply_plan(plan: Plan):
+    if Route.objects.filter(legacy_route_id__isnull=False).exists():
+        raise RuntimeError("Arrows already exist; roll back before migrating again.")
+    node_ids = {p.provider_id for p in plan.pairs} | {p.destination_id for p in plan.pairs}
+    node_ids |= {d.provider_id for d in plan.drafts} | {d.destination_id for d in plan.drafts}
+    integrations = {
+        str(i.pk): i for i in Integration.objects.filter(pk__in=node_ids - {None})
+    }
+    source_ids = {r for p in plan.pairs for r in p.route_ids} | {d.route_id for d in plan.drafts}
+    legacy_routes = {
+        str(r.pk): r
+        for r in Route.objects.filter(pk__in=source_ids).select_related("configuration")
+    }
+    for draft in plan.drafts:
+        source_route = legacy_routes[draft.route_id]
+        provider = integrations.get(draft.provider_id)
+        destination = integrations.get(draft.destination_id)
+        if draft.reuse:
+            route = source_route
+            route.provider, route.destination = provider, destination
+            route.enabled = False
+            route.legacy_route_id = source_route.pk
+            route.legacy_configuration = source_route.configuration
+            route.save()
+            continue
+        configuration = None
+        if source_route.configuration_id:
+            configuration = RouteConfiguration.objects.create(
+                name=source_route.configuration.name,
+                data=copy.deepcopy(source_route.configuration.data),
+            )
+        draft = Route.objects.create(
+            owner=source_route.owner,
+            name=f"{source_route.name} ({(provider or destination).name})"[:200],
+            additional=copy.deepcopy(source_route.additional),
+            configuration=configuration,
+            provider=provider,
+            destination=destination,
+            enabled=False,
+            legacy_route_id=source_route.pk,
+            legacy_configuration=source_route.configuration,
+        )
+        _keep_age(draft, source_route.created_at)
+    for pair in plan.pairs:
+        provider = integrations[pair.provider_id]
+        destination = integrations[pair.destination_id]
+        source_route = legacy_routes[pair.config_route_id]
+        configuration = None
+        if source_route.configuration_id:
+            configuration = RouteConfiguration.objects.create(
+                name=source_route.configuration.name,
+                data=trim_configuration(
+                    source_route.configuration.data, provider.pk, destination.pk
+                ),
+            )
+        if pair.reuse_route_id:
+            route = source_route
+            route.provider, route.destination = provider, destination
+            route.enabled = pair.enabled
+            route.legacy_route_id = source_route.pk
+            route.legacy_configuration = source_route.configuration
+            route.configuration = configuration
+            route.save()
+        else:
+            route = Route.objects.create(
+                owner=source_route.owner,
+                name=f"{provider.name} → {destination.name}"[:200],
+                additional=copy.deepcopy(source_route.additional),
+                configuration=configuration,
+                provider=provider,
+                destination=destination,
+                enabled=pair.enabled,
+                legacy_route_id=source_route.pk,
+                legacy_configuration=source_route.configuration,
+            )
+            _copy_filters(source_route, route, provider, destination)
+        # `return_of` orders reverse arrows by age; a reused row keeps its own, a new
+        # one takes the age of the oldest legacy route that claimed the pair
+        _keep_age(route, min(legacy_routes[r].created_at for r in pair.route_ids))
+    reused = {p.reuse_route_id for p in plan.pairs if p.reuse_route_id}
+    reused |= {d.route_id for d in plan.drafts if d.reuse}
+    Route.objects.filter(pk__in=source_ids - reused).update(superseded=True)
+    # `update` sends no signal: a provider whose pairs all migrated disabled no longer delivers
+    from integrations.signals import pause_idle_pull_tasks
+
+    pause_idle_pull_tasks(
+        RouteProvider.objects.filter(route_id__in=source_ids).values_list("integration_id", flat=True)
+    )
+
+
+def arrows_created_since_migration():
+    """Arrows with no legacy route behind them: made through the API after the migration."""
+    return Route.objects.filter(
+        provider__isnull=False, destination__isnull=False, legacy_route_id__isnull=True
+    ).count()
+
+
+@transaction.atomic
+def rollback():
+    """Put every legacy row back and drop what the migration created."""
+    Route.objects.filter(superseded=True).update(superseded=False)
+    arrows = list(Route.objects.filter(legacy_route_id__isnull=False))
+    made_by_migration = {
+        r.configuration_id
+        for r in arrows
+        if r.configuration_id and r.configuration_id != r.legacy_configuration_id
+    }
+    # restore the legacy rows before deleting arrows: each delete re-syncs the provider's
+    # pull tasks, which must already see the restored routing rules
+    created = [r for r in arrows if r.legacy_route_id != r.pk]
+    for route in arrows:
+        if route.legacy_route_id != route.pk:
+            continue
+        route.configuration_id = route.legacy_configuration_id
+        route.provider = route.destination = None
+        route.enabled = True
+        route.legacy_route_id = route.legacy_configuration = None
+        route.save()
+    for route in created:
+        route.delete()
+    RouteConfiguration.objects.filter(pk__in=made_by_migration).delete()
+
+
+# --- validation ---------------------------------------------------------------
+
+
+def _filters_signature(route, destination_id, provider_id):
+    rows = []
+    for f in SourceFilter.objects.filter(
+        routing_rule=route, destination_id=destination_id
+    ):
+        covered = set(str(p) for p in f.covered_providers.values_list("pk", flat=True))
+        if covered and str(provider_id) not in covered:
+            continue
+        rows.append(
+            (
+                f.type,
+                f.mode,
+                f.enabled,
+                f.include_default_source,
+                json.dumps(f.selector, sort_keys=True),
+                tuple(
+                    sorted(
+                        str(s)
+                        for s in f.sources.filter(integration_id=provider_id).values_list(
+                            "pk", flat=True
+                        )
+                    )
+                ),
+            )
+        )
+    return tuple(sorted(rows))
+
+
+def _canonical(data):
+    return json.dumps(data or {}, sort_keys=True)
+
+
+def legacy_deliveries(provider_id):
+    """What routing delivers for this provider today: the union of the destinations
+    of all its routes, each with the default route's configuration and filters."""
+    provider = Integration.objects.get(pk=provider_id)
+    if provider.default_route_id is None:
+        return {}
+    route_ids = RouteProvider.objects.filter(integration=provider).values("route_id")
+    destination_ids = (
+        RouteDestination.objects.filter(route_id__in=route_ids)
+        .values_list("integration_id", flat=True)
+        .distinct()
+    )
+    default = Route.objects.select_related(
+        "configuration", "legacy_configuration"
+    ).get(pk=provider.default_route_id)
+    # a reused row already points at its arrow configuration; routing used the original
+    original = default.legacy_configuration if default.legacy_route_id else default.configuration
+    data = original.data if original else {}
+    return {
+        str(d): (
+            _canonical(trim_configuration(data, provider.pk, d)),
+            _filters_signature(default, d, provider.pk),
+        )
+        for d in destination_ids
+        if str(d) != str(provider.pk)
+    }
+
+
+def arrow_deliveries(provider_id):
+    deliveries = {}
+    for route in Route.objects.filter(
+        provider_id=provider_id, enabled=True
+    ).select_related("configuration"):
+        data = route.configuration.data if route.configuration_id else {}
+        deliveries[str(route.destination_id)] = (
+            _canonical(data),
+            _filters_signature(route, route.destination_id, provider_id),
+        )
+    return deliveries
+
+
+@dataclass
+class Validation:
+    providers: int = 0
+    same: int = 0
+    expected_disabled: List[Tuple[str, str]] = field(default_factory=list)
+    missing: List[Tuple[str, str]] = field(default_factory=list)
+    extra: List[Tuple[str, str]] = field(default_factory=list)
+    differing: List[Tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def ok(self):
+        return not (self.missing or self.extra or self.differing)
+
+
+def validate() -> Validation:
+    """Compare, per provider, (destination, configuration, filters) before and after.
+
+    A pair that delivers today but whose arrow was migrated disabled (it was only in
+    a non-default route, or the provider has no default route) is an expected
+    exception, reported but not a failure."""
+    result = Validation()
+    provider_ids = set(
+        str(p) for p in RouteProvider.objects.values_list("integration_id", flat=True)
+    ) | set(str(p) for p in Route.objects.filter(provider__isnull=False, destination__isnull=False).values_list("provider_id", flat=True))
+    disabled = {
+        (str(p), str(d))
+        for p, d in Route.objects.filter(
+            provider__isnull=False, destination__isnull=False, enabled=False
+        ).values_list("provider_id", "destination_id")
+    }
+    for provider_id in sorted(provider_ids):
+        result.providers += 1
+        before = legacy_deliveries(provider_id)
+        after = arrow_deliveries(provider_id)
+        for destination_id in before.keys() | after.keys():
+            key = (provider_id, destination_id)
+            if destination_id not in after:
+                if key in disabled:
+                    result.expected_disabled.append(key)
+                else:
+                    result.missing.append(key)
+            elif destination_id not in before:
+                result.extra.append(key)
+            elif before[destination_id] != after[destination_id]:
+                result.differing.append(key)
+            else:
+                result.same += 1
+    return result
