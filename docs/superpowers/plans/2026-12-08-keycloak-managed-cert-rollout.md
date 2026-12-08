@@ -31,7 +31,7 @@
 
 ## Files
 
-All under `docs/ops/cdip-auth/` in this repo (new directory; this namespace has had no repo of record):
+The manifests live in `keycloak/prod/`, the existing record of what prod runs (see its README). The rollback copy was a local working file at `docs/ops/cdip-auth/` and is deliberately not committed: `kubectl apply -f keycloak/prod/` would apply it. The rollback is described in `keycloak/prod/README.md` instead, which also replaces the separate README listed below.
 
 - Create: `managed-certificate.yaml` — the `ManagedCertificate`, exactly as in the spec.
 - Create: `ingress.rollback-20261208.yaml` — the live Ingress as exported before any change.
@@ -44,7 +44,7 @@ All under `docs/ops/cdip-auth/` in this repo (new directory; this namespace has 
 
 **Files:**
 - Create: `docs/ops/cdip-auth/ingress.rollback-20261208.yaml`
-- Create: `docs/ops/cdip-auth/managed-certificate.yaml`
+- Create: `keycloak/prod/managed-certificate.yaml`
 
 **Produces:** a rollback manifest that `kubectl apply` can restore, and the manifest Task 2 applies.
 
@@ -93,7 +93,7 @@ Expected: `ingress.networking.k8s.io/keycloak configured (server dry run)`, and 
 - [ ] **Step 6: Write `managed-certificate.yaml`** with the manifest from the spec's Design section, and dry-run it:
 
 ```bash
-kubectl --context cdip-prod apply --dry-run=server -f docs/ops/cdip-auth/managed-certificate.yaml
+kubectl --context cdip-prod apply --dry-run=server -f keycloak/prod/managed-certificate.yaml
 ```
 
 Expected: `managedcertificate.networking.gke.io/keycloak created (server dry run)`.
@@ -110,7 +110,7 @@ Expected: `managedcertificate.networking.gke.io/keycloak created (server dry run
 - [ ] **Step 2: Create the certificate — MUTATES PROD**
 
 ```bash
-kubectl --context cdip-prod apply -f docs/ops/cdip-auth/managed-certificate.yaml
+kubectl --context cdip-prod apply -f keycloak/prod/managed-certificate.yaml
 ```
 
 - [ ] **Step 3: Annotate the Ingress — MUTATES PROD**
@@ -212,7 +212,7 @@ Re-run the Step 1 `ssl-certificates list`. Expected: only the `mcrt-…` cert re
 
 - [ ] **Step 7: Record the new state**
 
-Export the live Ingress to `docs/ops/cdip-auth/ingress.yaml`, stripped the same way as Task 1 Step 4 but keeping the `networking.gke.io/managed-certificates` annotation. Write `docs/ops/cdip-auth/README.md` as described under Files. Update the spec's `Status:` line to `implemented <date>`.
+Export the live Ingress to `keycloak/prod/ingress.yaml`, stripped the same way as Task 1 Step 4 but keeping the `networking.gke.io/managed-certificates` annotation. Write `docs/ops/cdip-auth/README.md` as described under Files. Update the spec's `Status:` line to `implemented <date>`.
 
 ---
 

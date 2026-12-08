@@ -38,7 +38,7 @@ Gundi v2 services under `gundiservice.org` do.
 - The cluster (GKE 1.35) has the `ManagedCertificate` CRD (`networking.gke.io/v1`); none are defined.
   cert-manager is not installed.
 - `pamdas.org` DNS is in Route53; there are no CAA records, so any CA may issue.
-- Manifests are hand-applied with `kubectl` (last-applied annotations; no Terraform owner).
+- Manifests are hand-applied with `kubectl` (no Terraform owner); `keycloak/prod/` in this repo is the record for the Deployment, Service and BackendConfig, but did not yet include the Ingress.
 
 ## Approaches
 
@@ -124,4 +124,4 @@ needs a separate decision (renewed wildcard, or cert-manager) before the 27th.
 ## Left to the builder
 
 - Whether to apply with `kubectl apply` of full manifests or `kubectl annotate` / `patch`.
-- Where the applied YAML is kept afterwards, since this namespace has no repo of record.
+- Where the applied YAML is kept afterwards. (Outcome: `keycloak/prod/`, alongside the existing prod manifests.)

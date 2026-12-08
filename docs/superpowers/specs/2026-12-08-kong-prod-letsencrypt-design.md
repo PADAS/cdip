@@ -143,5 +143,4 @@ uses its secret.
 ## Left to the builder
 
 - Exact cert-manager chart version and Helm values (defaults are fine; no Prometheus stack to wire).
-- Where the applied manifests live. Suggested: `docs/ops/cdip-prod01/`, beside the Keycloak ones in
-  `docs/ops/cdip-auth/`.
+- Where the applied manifests live. Suggested: `docs/ops/cdip-prod01/`. (The Keycloak ones are in `keycloak/prod/`.)
