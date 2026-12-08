@@ -1,0 +1,8 @@
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: keycloak
+  namespace: cdip-auth
+spec:
+  domains:
+    - cdip-auth.pamdas.org
