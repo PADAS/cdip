@@ -1,0 +1,13 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: cdip-prod01
+  namespace: cdip-prod01
+spec:
+  secretName: cdip-prod01-le-tls
+  dnsNames:
+    - cdip-prod01.pamdas.org
+    - cdip-api-prod01.pamdas.org
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer

@@ -8,11 +8,36 @@ here, checking the diff, and applying with server-side apply. Rollout steps are 
 | `deployment.yaml` | Deployment `keycloak` | Yes, if anything under `spec.template` changes |
 | `service.yaml` | Service `keycloak` (GKE load balancer, NEG) | No |
 | `backendconfig.yaml` | BackendConfig `keycloak` (load balancer health check, draining) | No |
+| `ingress.yaml` | Ingress `keycloak` (`cdip-auth.pamdas.org`, external HTTPS load balancer) | No |
+| `managed-certificate.yaml` | ManagedCertificate `keycloak` (TLS certificate for `cdip-auth.pamdas.org`) | No |
 
 Not in git: Secret `keycloak-credentials` (`KEYCLOAK_USER`, `KEYCLOAK_PASSWORD`, `DB_USER`, `DB_PASSWORD`). The
 Deployment references it by key. To rotate a value, update the Secret and run `kubectl rollout restart deploy/keycloak`.
 `KEYCLOAK_USER` / `KEYCLOAK_PASSWORD` only seed the admin user on an empty database; changing them does not change
 the existing admin password.
+
+## TLS
+
+Since 2026-12-08 the certificate for `cdip-auth.pamdas.org` is Google-managed: `managed-certificate.yaml` defines
+it and the `networking.gke.io/managed-certificates` annotation in `ingress.yaml` attaches it. Google issues and
+renews it; there is no secret to rotate. Design: `docs/superpowers/specs/2026-12-08-keycloak-managed-cert-design.md`.
+
+- Check it: `kubectl --context cdip-prod -n cdip-auth get managedcertificate keycloak` (expect `Active`).
+- It only issues and renews while DNS for `cdip-auth.pamdas.org` points at this Ingress's load balancer
+  (34.149.97.247). Do not delete and recreate the Ingress, and plan the certificate before any move to another
+  load balancer.
+- Rollback to the old `*.pamdas.org` wildcard, possible only until it expires on 2026-12-27: add this under
+  `spec` in `ingress.yaml` and apply. The annotation can stay.
+
+  ```yaml
+  tls:
+  - hosts:
+    - cdip-auth.pamdas.org
+    secretName: ingress-tls-20261227
+  ```
+
+- The first server-side diff of `managed-certificate.yaml` shows a one-line change to its last-applied annotation,
+  left by the client-side apply that created it. It is bookkeeping only.
 
 ## Workflow
 
