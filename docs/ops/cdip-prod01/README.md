@@ -14,6 +14,6 @@ Renewal needs `/.well-known/acme-challenge/` on port 80 to keep reaching Kong fo
 Check status: `kubectl --context cdip-prod -n cdip-prod01 get certificate cdip-prod01`
 
 Rollback: `ROLLBACK.md`. `certificate-staging.yaml` is the throwaway used to prove the challenge path; not applied.
-Traffic baselines around the switch (2026-12-08 22:49 UTC): `baseline-pre-switch.txt`, `baseline-post-switch.txt`.
+Traffic comparison around the switch (2026-12-08 22:49 UTC): `traffic-around-switch.md`.
 
 Design: `docs/superpowers/specs/2026-12-08-kong-prod-letsencrypt-design.md`
