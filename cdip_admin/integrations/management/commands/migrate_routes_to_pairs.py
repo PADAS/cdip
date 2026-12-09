@@ -19,6 +19,12 @@ class Command(BaseCommand):
             "--force", action="store_true", help="Roll back even if arrows were created after the migration."
         )
 
+        parser.add_argument(
+            "--allow-unmigrated",
+            action="store_true",
+            help="Apply even if some route has a provider that is also its own destination (that pair stops delivering).",
+        )
+
     def handle(self, *args, **options):
         if options["apply"] and options["rollback"]:
             raise CommandError("Use --apply or --rollback, not both.")
@@ -47,7 +53,7 @@ class Command(BaseCommand):
             self.stdout.write("Dry run. Nothing written; pass --apply.")
             return
         try:
-            route_graph.apply_plan(plan)
+            route_graph.apply_plan(plan, allow_unmigrated=options["allow_unmigrated"])
         except RuntimeError as exc:
             raise CommandError(str(exc))
         self.stdout.write("Applied.")

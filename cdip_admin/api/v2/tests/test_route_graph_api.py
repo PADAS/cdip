@@ -10,6 +10,7 @@ from django.urls import reverse
 from rest_framework import status
 
 from integrations import neighborhood, route_graph
+from integrations.provider_views import auto_route_name
 from integrations.models import (
     Integration,
     Route,
@@ -36,10 +37,10 @@ def make_node(integration_type_lotek):
 
 @pytest.fixture
 def make_arrow():
-    def _make(provider, destination, *, owner=None, enabled=True, **kwargs):
+    def _make(provider, destination, *, owner=None, enabled=True, name=None, **kwargs):
         return Route.objects.create(
             owner=owner or provider.owner,
-            name=f"{provider.name} to {destination.name}",
+            name=name or f"{provider.name} to {destination.name}",
             provider=provider,
             destination=destination,
             enabled=enabled,
@@ -905,6 +906,50 @@ def test_a_page_counts_providers_and_never_splits_one(
     on_second = {group_of(r) for r in rows(second)}
     assert len(on_first) == 2 and len(on_second) == 1 and not on_first & on_second
     assert on_first | on_second == {str(p.id) for p in providers}
+
+
+def test_a_page_never_holds_more_than_a_hundred_providers(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    target = make_node(organization)
+    for _ in range(101):
+        make_arrow(make_node(organization), target)
+
+    response = listing(api_client, org_admin_user, pager="page", page_size=500)
+
+    assert response.json()["count"] == 101
+    assert len(rows(response)) == 100
+
+
+def test_an_automatic_name_does_not_show_an_integration_the_user_cannot_see(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs = make_node(organization), make_node(other_organization)
+    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name))
+    api_client.force_authenticate(org_admin_user)
+
+    listed = next(r for r in rows(listing(api_client, org_admin_user)) if r["id"] == str(route.id))
+    detail = api_client.get(routes_url(route.id))
+
+    expected = f"{mine.name} → (hidden)"
+    assert listed["name"] == expected
+    assert detail.json()["name"] == expected
+    route.refresh_from_db()
+    assert theirs.name in route.name  # stored as is; the reading is what changes
+
+
+def test_an_automatic_name_is_kept_for_those_who_see_both_ends_and_a_typed_name_always(
+    api_client, org_admin_user, superuser, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs, third = make_node(organization), make_node(other_organization), make_node(organization)
+    automatic = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name))
+    typed = make_arrow(mine, third, name=f"{third.name} secret plan")
+
+    as_superuser = {r["id"]: r["name"] for r in rows(listing(api_client, superuser))}
+    as_admin = {r["id"]: r["name"] for r in rows(listing(api_client, org_admin_user))}
+
+    assert as_superuser[str(automatic.id)] == automatic.name
+    assert as_admin[str(typed.id)] == typed.name
 
 
 def test_the_list_orders_providers_by_name_and_filters_by_owner_and_search(

@@ -1753,9 +1753,9 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
             anchor = provider or destination
             attrs.setdefault("owner", anchor.owner)
             if not attrs.get("name"):
-                attrs["name"] = " → ".join(
-                    i.name if i else "…" for i in (provider, destination)
-                )[:200]
+                attrs["name"] = provider_views.auto_route_name(
+                    provider.name if provider else None, destination.name if destination else None
+                )
         return attrs
 
     def validate(self, attrs: dict) -> dict:
@@ -1894,6 +1894,19 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
                 )
 
 
+class _RouteListSerializer(serializers.ListSerializer):
+    """Looks up, once per page, which integrations the user can see, to keep another
+    organization's integration name out of an automatic route name."""
+
+    def to_representation(self, data):
+        data = list(data)
+        user = getattr(self.context.get("request"), "user", None)
+        if user is not None:
+            ends = {i for r in data for i in (r.provider_id, r.destination_id) if i}
+            self.context["visible_integrations"] = provider_views.visible_integration_ids(user, ends)
+        return super().to_representation(data)
+
+
 class RouteRetrieveFullSerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(read_only=True)
     # Lists with one element for an arrow, so clients (and cdip-routing) keep reading the
@@ -1908,6 +1921,7 @@ class RouteRetrieveFullSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Route
+        list_serializer_class = _RouteListSerializer
         fields = (
             "id",
             "name",
@@ -1924,6 +1938,17 @@ class RouteRetrieveFullSerializer(serializers.ModelSerializer):
             "additional",
             # No "filters" here on purpose — see RouteDetailSerializer.
         )
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        visible = self.context.get("visible_integrations")
+        if visible is None:
+            user = getattr(self.context.get("request"), "user", None)
+            if user is None or not (instance.provider_id and instance.destination_id):
+                return data
+            visible = provider_views.visible_integration_ids(user, {instance.provider_id, instance.destination_id})
+        data["name"] = provider_views.display_route_name(instance, visible)
+        return data
 
     def get_data_providers(self, obj):
         # a graph row already holds its provider (the views select_related it): no query per route

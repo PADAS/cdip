@@ -22,6 +22,7 @@ from integrations.models import (
     RouteProvider,
     SourceFilter,
 )
+from integrations.provider_views import auto_route_name
 
 Pair = Tuple[str, str]
 
@@ -207,7 +208,14 @@ def _keep_age(route, created_at):
 
 
 @transaction.atomic
-def apply_plan(plan: Plan):
+def apply_plan(plan: Plan, allow_unmigrated: bool = False):
+    if plan.unmigrated and not allow_unmigrated:
+        raise RuntimeError(
+            f"{len(plan.unmigrated)} route(s) hold a pair whose provider is also its destination, "
+            "which a graph cannot store as an arrow and would stop delivering: "
+            + ", ".join(sorted(plan.unmigrated))
+            + ". Fix them or pass --allow-unmigrated."
+        )
     if Route.objects.filter(legacy_route_id__isnull=False).exists():
         raise RuntimeError("Arrows already exist; roll back before migrating again.")
     node_ids = {p.provider_id for p in plan.pairs} | {p.destination_id for p in plan.pairs}
@@ -273,7 +281,7 @@ def apply_plan(plan: Plan):
         else:
             route = Route.objects.create(
                 owner=source_route.owner,
-                name=f"{provider.name} → {destination.name}"[:200],
+                name=auto_route_name(provider.name, destination.name),
                 additional=copy.deepcopy(source_route.additional),
                 configuration=configuration,
                 provider=provider,

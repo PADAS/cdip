@@ -306,6 +306,26 @@ def test_a_route_whose_provider_is_also_its_destination_is_not_an_arrow(
     assert plan.unmigrated[str(route.pk)] == "provider_is_destination"
 
 
+def test_a_provider_that_is_also_its_destination_blocks_the_migration_unless_allowed(
+    make_provider, make_destination, make_route
+):
+    provider, destination = make_provider(), make_destination()
+    route = make_route([provider], [provider, destination])
+    set_default(provider, route)
+    plan = route_graph.build_plan()
+
+    with pytest.raises(RuntimeError, match=str(route.pk)):
+        route_graph.apply_plan(plan)
+
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+    route.refresh_from_db()
+    assert not route.superseded
+
+    route_graph.apply_plan(plan, allow_unmigrated=True)
+
+    assert Route.objects.filter(provider=provider, destination=destination).exists()
+
+
 def test_filters_follow_their_destination_when_a_route_is_split(
     make_provider, make_destination, make_route
 ):

@@ -103,6 +103,28 @@ def settings_for_new_route(provider, destination):
     return None
 
 
+HIDDEN_END_NAME = "(hidden)"
+
+
+def auto_route_name(provider_name, destination_name):
+    """The name a route gets when nobody names it. `None` is a missing end."""
+    return f"{provider_name or '…'} → {destination_name or '…'}"[:200]
+
+
+def display_route_name(route, visible_ids):
+    """The route's name, without another organization's integration name. Only the automatic
+    name is rewritten: a name somebody typed is theirs."""
+    provider, destination = route.provider, route.destination
+    if not (provider and destination) or route.name != auto_route_name(provider.name, destination.name):
+        return route.name
+    if provider.pk in visible_ids and destination.pk in visible_ids:
+        return route.name
+    return auto_route_name(
+        provider.name if provider.pk in visible_ids else HIDDEN_END_NAME,
+        destination.name if destination.pk in visible_ids else HIDDEN_END_NAME,
+    )
+
+
 def visible_integration_ids(user, integration_ids):
     return set(
         get_user_integrations_qs(user=user)
