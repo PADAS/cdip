@@ -1038,6 +1038,101 @@ def test_the_list_can_be_filtered_by_the_health_of_the_provider(
     assert set(providers_in(response)) == {str(broken.id)}
 
 
+def test_an_integration_of_another_organization_is_only_an_id_in_a_route_row(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs = make_node(organization), make_node(other_organization)
+    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name))
+    api_client.force_authenticate(org_admin_user)
+
+    listed = next(r for r in rows(listing(api_client, org_admin_user)) if r["id"] == str(route.id))
+    detail = api_client.get(routes_url(route.id)).json()
+
+    for row in (listed, detail):
+        assert row["destination"] == {"id": str(theirs.id)}
+        assert row["destinations"] == []
+        assert row["provider"]["name"] == mine.name
+        assert [p["id"] for p in row["data_providers"]] == [str(mine.id)]
+        assert theirs.name not in str(row)
+
+
+def test_search_does_not_match_the_name_of_an_integration_the_user_cannot_see(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs = make_node(organization, "Mine"), make_node(other_organization, "Hidden-Name")
+    make_arrow(mine, theirs, name="plain")
+
+    by_foreign_name = listing(api_client, org_admin_user, search="Hidden-Name")
+    by_own_name = listing(api_client, org_admin_user, search=mine.name)
+
+    assert rows(by_foreign_name) == []
+    assert len(rows(by_own_name)) == 1
+
+
+def test_a_destination_filter_does_not_match_the_stale_list_rows_of_an_edited_arrow(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b, c = make_node(organization), make_node(organization), make_node(organization)
+    moved = make_arrow(a, c)
+    RouteDestination.objects.create(route=moved, integration=b)
+
+    response = listing(api_client, org_admin_user, destination_url=b.base_url)
+
+    assert rows(response) == []
+
+
+def test_a_destination_type_filter_looks_at_what_a_provider_sends_not_at_its_returns(
+    api_client, org_admin_user, organization, make_arrow, typed_nodes
+):
+    a, b, _ = typed_nodes
+    make_arrow(a, b)
+    make_arrow(b, a)  # the return: it ends at a node of a's type
+
+    response = listing(api_client, org_admin_user, destination_type__in=a.type.value)
+
+    assert rows(response) == []
+
+
+def test_connections_are_found_by_the_name_of_an_arrow_destination(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b = make_node(organization), make_node(organization, "Findable")
+    make_arrow(a, b)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.get(reverse("connections-list"), {"search": "Findable"})
+
+    assert response.status_code == status.HTTP_200_OK, response.content
+    assert [r["id"] for r in response.json()["results"]] == [str(a.id)]
+
+
+def test_a_page_of_providers_costs_at_most_one_query_more_per_provider(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    def build(n):
+        for _ in range(n):
+            provider, destination = make_node(organization), make_node(organization)
+            for node in (provider, destination):
+                IntegrationStatus.objects.get_or_create(integration=node)
+            make_arrow(provider, destination)
+
+    def queries():
+        with CaptureQueriesContext(connection) as captured:
+            listing(api_client, org_admin_user, pager="page", page_size=50)
+        return len(captured)
+
+    build(2)
+    few = queries()
+    build(6)
+
+    # The one query per route is the activity log's ChangeLogMixin reading `first_provider`
+    # while the row is built; the summaries, owners, types and statuses are joined.
+    assert queries() <= few + 6 + 1
+
+
 def test_the_list_orders_by_workspace_and_technology_and_refuses_anything_else(
     api_client, superuser, organization, other_organization, make_node, make_arrow, typed_nodes
 ):

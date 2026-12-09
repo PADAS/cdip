@@ -611,13 +611,21 @@ class IntegrationRetrieveFullSerializer(serializers.ModelSerializer):
             "status_details",
         )
 
+    @staticmethod
+    def _integration_status(obj):
+        # A view that select_related("...status") has it already; otherwise it is created
+        # on first read, as before.
+        try:
+            return obj.status
+        except IntegrationStatus.DoesNotExist:
+            integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
+            return integration_status
+
     def get_status(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status
+        return self._integration_status(obj).status
 
     def get_status_details(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status_details
+        return self._integration_status(obj).status_details
 
 
 class IntegrationConfigurationCreateUpdateSerializer(serializers.ModelSerializer):
@@ -807,13 +815,21 @@ class IntegrationSummarySerializer(serializers.ModelSerializer):
         model = Integration
         fields = ("id", "name", "owner", "type", "base_url", "status", "status_details", )
 
+    @staticmethod
+    def _integration_status(obj):
+        # A view that select_related("...status") has it already; otherwise it is created
+        # on first read.
+        try:
+            return obj.status
+        except IntegrationStatus.DoesNotExist:
+            integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
+            return integration_status
+
     def get_status(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status
+        return self._integration_status(obj).status
 
     def get_status_details(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status_details
+        return self._integration_status(obj).status_details
 
 
 class IntegrationURLSerializer(serializers.ModelSerializer):
@@ -1896,7 +1912,7 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
 
 class _RouteListSerializer(serializers.ListSerializer):
     """Looks up, once per page, which integrations the user can see, to keep another
-    organization's integration name out of an automatic route name."""
+    organization's integrations out of the rows."""
 
     def to_representation(self, data):
         data = list(data)
@@ -1904,6 +1920,7 @@ class _RouteListSerializer(serializers.ListSerializer):
         if user is not None:
             ends = {i for r in data for i in (r.provider_id, r.destination_id) if i}
             self.context["visible_integrations"] = provider_views.visible_integration_ids(user, ends)
+            self.context["checked_integrations"] = set(ends)
         return super().to_representation(data)
 
 
@@ -1941,12 +1958,25 @@ class RouteRetrieveFullSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        visible = self.context.get("visible_integrations")
-        if visible is None:
-            user = getattr(self.context.get("request"), "user", None)
-            if user is None or not (instance.provider_id and instance.destination_id):
-                return data
-            visible = provider_views.visible_integration_ids(user, {instance.provider_id, instance.destination_id})
+        user = getattr(self.context.get("request"), "user", None)
+        if user is None or not instance.is_graph_row:
+            return data
+        # An integration the user cannot see is an id and nothing more, as in the walk: a route
+        # is visible by its owner, but its ends may belong to another organization. A route not
+        # yet migrated keeps listing its ends as before.
+        ends = [data[key] for key in ("provider", "destination") if data.get(key)]
+        ends += data["data_providers"] + data["destinations"]
+        ids = {uuid.UUID(str(end["id"])) for end in ends}
+        visible = self.context.setdefault("visible_integrations", set())
+        missing = ids - visible - self.context.setdefault("checked_integrations", set())
+        if missing:
+            visible |= provider_views.visible_integration_ids(user, missing)
+            self.context["checked_integrations"] |= missing
+        for key in ("provider", "destination"):
+            if data.get(key) and uuid.UUID(str(data[key]["id"])) not in visible:
+                data[key] = {"id": data[key]["id"]}
+        for key in ("data_providers", "destinations"):
+            data[key] = [end for end in data[key] if uuid.UUID(str(end["id"])) in visible]
         data["name"] = provider_views.display_route_name(instance, visible)
         return data
 

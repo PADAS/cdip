@@ -107,9 +107,12 @@ def _load_legacy():
         str(pk): str(route_id) if route_id else None
         for pk, route_id in Integration.objects.values_list("pk", "default_route_id")
     }
-    # rows an earlier run already converted carry legacy_route_id
+    # a row with ends is an arrow made through the API; one an earlier run converted carries
+    # legacy_route_id
     routes = list(
-        Route.objects.filter(legacy_route_id__isnull=True)
+        Route.objects.filter(
+            legacy_route_id__isnull=True, provider__isnull=True, destination__isnull=True
+        )
         .order_by("created_at", "pk")
         .values_list("pk", flat=True)
     )
@@ -336,6 +339,14 @@ def rollback():
     for route in created:
         route.delete()
     RouteConfiguration.objects.filter(pk__in=made_by_migration).delete()
+    # `apply_plan` paused the pull tasks of providers left without routes; the restored routes
+    # (saved with no provider, so no signal) give them routing rules again
+    from integrations.signals import _sync_pull_tasks
+
+    for integration in Integration.objects.filter(
+        pk__in=RouteProvider.objects.values("integration_id")
+    ):
+        _sync_pull_tasks(integration)
 
 
 # --- validation ---------------------------------------------------------------

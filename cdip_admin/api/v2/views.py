@@ -336,6 +336,11 @@ class ConnectionsView(
         "owner__name",  # Organizations
         "^status__status",
         "^routing_rules_by_provider__destinations__status__status",
+        # Providers whose destinations are arrows (the lists above only reach legacy routes).
+        "routes_out__destination__name",
+        "routes_out__destination__type__name",
+        "routes_out__destination__base_url",
+        "^routes_out__destination__status__status",
     ]
 
     def get_queryset(self):
@@ -481,7 +486,7 @@ class RoutesView(viewsets.ModelViewSet):
     filter_backends = [
         drf_filters.OrderingFilter,
         django_filters.rest_framework.DjangoFilterBackend,
-        custom_filters.CustomizableSearchFilter
+        custom_filters.RouteSearchFilter
     ]
     filterset_class = RouteFilter
     ordering_fields = ['id', 'name', 'owner__name']
@@ -566,6 +571,8 @@ class RoutesView(viewsets.ModelViewSet):
                 Q(destination__type__value__in=destination_types)
                 | Q(destination__isnull=True, destinations__type__value__in=destination_types)
             )
+        if destination_types or {"destination_url", "destination_url__in"} & request.query_params.keys():
+            matching = matching.filter(return_of_id__isnull=True)
         if not include_returns:
             matching = matching.filter(return_of_id__isnull=True)
 
@@ -614,7 +621,11 @@ class RoutesView(viewsets.ModelViewSet):
         page = paginator.paginate_queryset(groups, request, view=self)
         order = {group_id: index for index, group_id in enumerate(page)}
         routes = sorted(
-            rows.filter(group_id__in=order.keys()).select_related("provider", "destination", "configuration"),
+            rows.filter(group_id__in=order.keys()).select_related(
+                "provider", "destination", "configuration",
+                "provider__owner", "provider__type", "provider__status",
+                "destination__owner", "destination__type", "destination__status",
+            ),
             key=lambda r: (order[r.group_id], r.created_at, r.pk),
         )
         data = self.get_serializer(routes, many=True).data
@@ -645,7 +656,9 @@ class RoutesView(viewsets.ModelViewSet):
         annotated = {
             r.pk: r
             for r in self.get_queryset().filter(pk__in=[r.pk for r in arrows]).select_related(
-                "provider", "destination", "configuration"
+                "provider", "destination", "configuration",
+                "provider__owner", "provider__type", "provider__status",
+                "destination__owner", "destination__type", "destination__status",
             )
         }
         # The return flag of routes the user cannot see still decides what `include_returns`
@@ -656,10 +669,12 @@ class RoutesView(viewsets.ModelViewSet):
         )
         if not self._include_returns(request):
             arrows = [r for r in arrows if not is_return[r.pk]]
-        visible_integrations = provider_views.visible_integration_ids(
-            request.user, {i for r in arrows for i in (r.provider_id, r.destination_id)}
-        )
         draft_rows = {d.pk: d for d in self.get_queryset().filter(pk__in=[d.pk for d in drafts])}
+        # One pass over the serializer, which also leaves out what the user cannot see.
+        shown_rows = list(annotated.values()) + list(draft_rows.values())
+        serialized = {
+            row.pk: data for row, data in zip(shown_rows, self.get_serializer(shown_rows, many=True).data)
+        }
         entries = []
         for route in sorted(arrows + drafts, key=lambda r: (route_hop[r.pk], r.created_at, r.pk)):
             shown = annotated.get(route.pk) or draft_rows.get(route.pk)
@@ -672,13 +687,7 @@ class RoutesView(viewsets.ModelViewSet):
                     "hop": route_hop[route.pk],
                 })
                 continue
-            entry = dict(self.get_serializer(shown).data)
-            for end in ("provider", "destination"):
-                end_id = getattr(shown, f"{end}_id")
-                if end_id and end_id not in visible_integrations and entry.get(end):
-                    entry[end] = {"id": str(end_id)}
-            for key in ("data_providers", "destinations"):
-                entry[key] = [i for i in entry[key] if uuid.UUID(str(i["id"])) in visible_integrations]
+            entry = dict(serialized[shown.pk])
             entry["hop"] = route_hop[route.pk]
             entries.append(entry)
         return Response({"results": entries, "truncated": truncated})

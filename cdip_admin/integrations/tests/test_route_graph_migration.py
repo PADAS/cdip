@@ -629,6 +629,38 @@ def test_migrating_a_provider_whose_pairs_all_come_out_disabled_pauses_its_pull_
     assert not pull_task.enabled
 
 
+def test_rollback_resumes_the_pull_task_that_the_migration_paused(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    make_route([provider_lotek_panthera], [make_destination()])
+    _set_task(pull_task, True)
+    migrate()
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+    route_graph.rollback()
+
+    pull_task.refresh_from_db()
+    assert pull_task.enabled
+
+
+def test_an_arrow_made_through_the_api_survives_a_new_plan(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    migrate()
+    made = Route.objects.create(owner=provider.owner, name="by hand", provider=provider, destination=d2)
+    route_graph.rollback()
+
+    plan = route_graph.build_plan()
+    route_graph.apply_plan(plan)
+
+    made.refresh_from_db()
+    assert (made.provider_id, made.destination_id) == (provider.pk, d2.pk)
+    assert not plan.drafts
+
+
 def test_rollback_command_refuses_when_arrows_were_made_after_the_migration_unless_forced(
     make_provider, make_destination, make_route
 ):

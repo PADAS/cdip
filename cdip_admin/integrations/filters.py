@@ -678,7 +678,8 @@ class RouteFilter(django_filters_rest.FilterSet):
     def filter_by_destination_url(self, queryset, name, value):
         urls = self._as_list(value)
         return queryset.filter(
-            Q(destination__base_url__in=urls) | Q(destinations__base_url__in=urls)
+            Q(destination__base_url__in=urls)
+            | Q(destination__isnull=True, destinations__base_url__in=urls)
         ).distinct()
 
 
