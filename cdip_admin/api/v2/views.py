@@ -536,7 +536,10 @@ class RoutesView(viewsets.ModelViewSet):
         if "integration_id" in request.query_params:
             return self._list_around_integration(request)
         include_returns = self._include_returns(request)
-        if RouteFilter.base_filters.keys() & request.query_params.keys():
+        if (
+            request.query_params.get("view") != "provider"
+            and RouteFilter.base_filters.keys() & request.query_params.keys()
+        ):
             queryset = self.filter_queryset(self.get_queryset())
             if not include_returns:
                 queryset = queryset.filter(return_of_id__isnull=True)
@@ -545,24 +548,44 @@ class RoutesView(viewsets.ModelViewSet):
             return self.get_paginated_response(serializer.data)
         return self._list_by_provider(request, include_returns)
 
+    PROVIDER_VIEW_ORDERINGS = {"name", "owner__name", "type__name"}
+
+    @staticmethod
+    def _csv(request, name):
+        return [v for v in request.query_params.get(name, "").split(",") if v]
+
     def _list_by_provider(self, request, include_returns):
         # A page is a list of groups, each a provider view. A route with no ends at all (a
         # legacy route not yet migrated) is a group of its own, and a draft with only a
         # destination belongs to that destination's view, not to this list.
-        matching = self.filter_queryset(self.get_queryset()).filter(
-            Q(provider__isnull=False) | Q(destination__isnull=True)
-        )
+        shown = Q(provider__isnull=False) | Q(destination__isnull=True)
+        matching = self.filter_queryset(self.get_queryset()).filter(shown)
+        destination_types = self._csv(request, "destination_type__in")
+        if destination_types:
+            matching = matching.filter(
+                Q(destination__type__value__in=destination_types)
+                | Q(destination__isnull=True, destinations__type__value__in=destination_types)
+            )
         if not include_returns:
             matching = matching.filter(return_of_id__isnull=True)
+
         # A return belongs to the provider of the original it returns for.
-        rows = self.get_queryset().filter(pk__in=matching.values("pk")).annotate(
-            group_id=Case(
-                When(provider__isnull=True, then=F("id")),
-                When(return_of_id__isnull=False, then=F("destination_id")),
-                default=F("provider_id"),
+        def with_group(queryset):
+            return queryset.annotate(
+                group_id=Case(
+                    When(provider__isnull=True, then=F("id")),
+                    When(return_of_id__isnull=False, then=F("destination_id")),
+                    default=F("provider_id"),
+                )
             )
-        )
-        providers = Integration.objects.filter(pk__in=rows.values("group_id")).order_by("name", "id")
+
+        # The filters choose which providers are listed; a listed provider shows all its routes.
+        matching_groups = with_group(self.get_queryset().filter(pk__in=matching.values("pk"))).values("group_id")
+        rows = with_group(self.get_queryset().filter(shown))
+        if not include_returns:
+            rows = rows.filter(return_of_id__isnull=True)
+        rows = rows.filter(group_id__in=matching_groups)
+        providers = Integration.objects.filter(pk__in=rows.values("group_id"))
         unattached = rows.filter(provider__isnull=True).order_by("created_at", "id")
         if owner := request.query_params.get("owner"):
             try:
@@ -571,6 +594,21 @@ class RoutesView(viewsets.ModelViewSet):
                 raise drf_exceptions.ValidationError({"owner": "A valid organization id is required."})
             providers = providers.filter(owner_id=owner_id)
             unattached = unattached.filter(owner_id=owner_id)
+        # Health and technology describe the provider; a route not yet migrated has none.
+        provider_types = self._csv(request, "provider_type__in")
+        if provider_types:
+            providers = providers.filter(type__value__in=provider_types)
+        statuses = self._csv(request, "status")
+        if statuses:
+            providers = providers.filter(status__status__in=statuses)
+        if provider_types or statuses:
+            unattached = unattached.none()
+        ordering = request.query_params.get("ordering", "name")
+        if ordering.lstrip("-") not in self.PROVIDER_VIEW_ORDERINGS:
+            raise drf_exceptions.ValidationError(
+                {"ordering": f"Use one of: {', '.join(sorted(self.PROVIDER_VIEW_ORDERINGS))}, with an optional leading '-'."}
+            )
+        providers = providers.order_by(ordering, "id")
         groups = list(providers.values_list("pk", flat=True)) + list(unattached.values_list("pk", flat=True))
         paginator = ProviderViewsPagination()
         page = paginator.paginate_queryset(groups, request, view=self)

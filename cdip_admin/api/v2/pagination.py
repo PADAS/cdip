@@ -53,8 +53,8 @@ class _ProviderViewsPageNumber(PageNumberPagination):
 
 class ProviderViewsPagination(ProxyPagination):
     """The provider list keeps the house ``?pager=`` choice, without the cursor pager. A page
-    is a number of providers, not of routes, ordered by provider name and then id (an
-    ``ordering`` parameter does not apply), so a page never splits a provider and ``count``
+    is a number of providers, not of routes, ordered by provider name (or by ``ordering``: name,
+    owner__name, type__name) and then id, so a page never splits a provider and ``count``
     is the number of providers."""
 
     default_pager = _ProviderViewsLimitOffset

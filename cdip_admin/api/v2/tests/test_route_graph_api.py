@@ -13,6 +13,8 @@ from integrations import neighborhood, route_graph
 from integrations.provider_views import auto_route_name
 from integrations.models import (
     Integration,
+    IntegrationStatus,
+    IntegrationType,
     Route,
     RouteConfiguration,
     RouteDestination,
@@ -965,6 +967,95 @@ def test_the_list_orders_providers_by_name_and_filters_by_owner_and_search(
 
     assert providers_in(everything)[0] == str(a.id)
     assert set(providers_in(by_owner)) == {str(a.id)}
+
+
+@pytest.fixture
+def typed_nodes(organization, make_node, integration_type_lotek):
+    """A provider of each of two types, each sending to a destination of its own type."""
+    other_type = IntegrationType.objects.create(name="Other type", value="other_type")
+    a, b = make_node(organization, "Alpha"), make_node(organization, "Beta")
+    b.type = other_type
+    b.save()
+    return a, b, other_type
+
+
+def test_the_list_can_be_filtered_by_provider_type_and_still_shows_every_route_of_the_provider(
+    api_client, org_admin_user, organization, make_node, make_arrow, typed_nodes
+):
+    a, b, _ = typed_nodes
+    one, two = make_node(organization), make_node(organization)
+    make_arrow(a, one)
+    make_arrow(a, two)
+    make_arrow(b, one)
+
+    response = listing(api_client, org_admin_user, provider_type__in=a.type.value)
+
+    assert set(providers_in(response)) == {str(a.id)}
+    assert len(rows(response)) == 2
+    assert response.json()["count"] == 1
+
+
+def test_the_list_can_be_filtered_by_the_type_of_a_destination(
+    api_client, org_admin_user, organization, make_node, make_arrow, typed_nodes
+):
+    a, b, other_type = typed_nodes
+    plain = make_node(organization)
+    make_arrow(a, b)  # a sends to a destination of the other type
+    make_arrow(b, plain)
+
+    response = listing(api_client, org_admin_user, destination_type__in=other_type.value)
+
+    assert set(providers_in(response)) == {str(a.id)}
+
+
+def test_the_list_can_be_filtered_by_destination_url_with_the_provider_view_switch(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b = make_node(organization), make_node(organization)
+    target, other = make_node(organization), make_node(organization)
+    make_arrow(a, target)
+    make_arrow(a, other)
+    make_arrow(b, other)
+
+    flat = listing(api_client, org_admin_user, destination_url=target.base_url)
+    grouped = listing(api_client, org_admin_user, destination_url=target.base_url, view="provider")
+
+    assert [r["destination"]["id"] for r in rows(flat)] == [str(target.id)]
+    assert set(providers_in(grouped)) == {str(a.id)}
+    assert len(rows(grouped)) == 2  # both routes of the provider, not only the matching one
+
+
+def test_the_list_can_be_filtered_by_the_health_of_the_provider(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    healthy, broken, target = make_node(organization), make_node(organization), make_node(organization)
+    make_arrow(healthy, target)
+    make_arrow(broken, target)
+    IntegrationStatus.objects.update_or_create(integration=broken, defaults={"status": "unhealthy"})
+
+    response = listing(api_client, org_admin_user, status="unhealthy")
+
+    assert set(providers_in(response)) == {str(broken.id)}
+
+
+def test_the_list_orders_by_workspace_and_technology_and_refuses_anything_else(
+    api_client, superuser, organization, other_organization, make_node, make_arrow, typed_nodes
+):
+    a, b, _ = typed_nodes
+    mine, theirs = make_node(organization, "Zed"), make_node(other_organization, "Gamma")
+    target = make_node(organization)
+    for node in (a, b, mine, theirs):
+        make_arrow(node, target)
+
+    by_name_desc = listing(api_client, superuser, ordering="-name")
+    by_type = listing(api_client, superuser, ordering="type__name")
+    refused = listing(api_client, superuser, ordering="base_url")
+
+    names = [r["provider"]["name"] for r in rows(by_name_desc)]
+    assert names == sorted(names, reverse=True)
+    types = [r["provider"]["type"]["name"] for r in rows(by_type)]
+    assert types == sorted(types)
+    assert refused.status_code == status.HTTP_400_BAD_REQUEST
 
 
 def test_include_returns_false_leaves_the_returns_out_of_the_list(
