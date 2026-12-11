@@ -101,3 +101,67 @@ def test_a_partial_save_that_leaves_enabled_alone_does_not_resume_a_paused_task(
 
     pull_task.refresh_from_db()
     assert not pull_task.enabled
+
+
+def test_a_full_save_of_an_unchanged_pair_does_not_resume_a_paused_task(
+    provider_lotek_panthera, pull_task, destination
+):
+    arrow = _arrow(provider_lotek_panthera, destination)
+    PeriodicTask.objects.filter(pk=pull_task.pk).update(enabled=False)
+
+    arrow.notes = "only a note"
+    arrow.save()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_deleting_an_arrow_never_resumes_a_paused_task(
+    provider_lotek_panthera, pull_task, destination, organization, integration_type_er
+):
+    other = Integration.objects.create(
+        type=integration_type_er, owner=organization, name="Other", base_url="https://other.test.org"
+    )
+    _arrow(provider_lotek_panthera, destination)
+    doomed = _arrow(provider_lotek_panthera, other)
+    PeriodicTask.objects.filter(pk=pull_task.pk).update(enabled=False)
+
+    doomed.delete()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_a_new_pull_configuration_stays_paused_when_every_arrow_of_the_provider_is_off(
+    organization, integration_type_lotek, lotek_action_pull_positions, destination
+):
+    from integrations.models import IntegrationConfiguration
+
+    provider = Integration.objects.create(
+        type=integration_type_lotek, owner=organization, name="Lotek", base_url="https://lotek.test.org"
+    )
+    RouteProvider.objects.filter(integration=provider).delete()
+    _arrow(provider, destination, enabled=False)
+
+    config = IntegrationConfiguration.objects.create(
+        integration=provider, action=lotek_action_pull_positions, data={}
+    )
+
+    config.periodic_task.refresh_from_db()
+    assert not config.periodic_task.enabled
+
+
+def test_an_arrow_to_a_movebank_destination_refreshes_the_permissions(
+    provider_lotek_panthera, organization, integration_type_movebank, django_capture_on_commit_callbacks
+):
+    from unittest import mock
+
+    movebank = Integration.objects.create(
+        type=integration_type_movebank, owner=organization, name="MB", base_url="https://mb.test.org"
+    )
+
+    with mock.patch("integrations.signals.recreate_and_send_movebank_permissions_csv_file") as task:
+        with django_capture_on_commit_callbacks(execute=True):
+            _arrow(provider_lotek_panthera, movebank)
+
+    task.delay.assert_called_once()

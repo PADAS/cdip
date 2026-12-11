@@ -14,7 +14,7 @@ from integrations import neighborhood, provider_views
 # Aliased: `SourceFilter` in this module is the DRF FilterSet imported above, not the
 # model of the same name.
 from integrations.models import Source, SourceFilter as SourceFilterModel
-from integrations.filters import IntegrationFilter, ConnectionFilter, IntegrationTypeFilter, SourceFilter, RouteFilter, \
+from integrations.filters import UNTOUCHED_LEGACY, IntegrationFilter, ConnectionFilter, IntegrationTypeFilter, SourceFilter, RouteFilter, \
     GundiTraceFilter, ActivityLogFilter
 from accounts.models import AccountProfileOrganization, EULA
 from accounts.utils import remove_members_from_organization, get_user_organizations_qs
@@ -569,7 +569,7 @@ class RoutesView(viewsets.ModelViewSet):
         if destination_types:
             matching = matching.filter(
                 Q(destination__type__value__in=destination_types)
-                | Q(destination__isnull=True, destinations__type__value__in=destination_types)
+                | Q(**UNTOUCHED_LEGACY, destinations__type__value__in=destination_types)
             )
         if destination_types or {"destination_url", "destination_url__in"} & request.query_params.keys():
             matching = matching.filter(return_of_id__isnull=True)

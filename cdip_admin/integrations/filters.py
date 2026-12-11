@@ -485,6 +485,11 @@ class IntegrationFilter(django_filters_rest.FilterSet):
         return queryset.filter(used if value else ~used).distinct()
 
 
+# The M2M rows of a migrated arrow stay for rollback, so they only count on a route that has
+# not been touched: no end of its own and no legacy_route_id.
+UNTOUCHED_LEGACY = {"provider__isnull": True, "destination__isnull": True, "legacy_route_id__isnull": True}
+
+
 class ConnectionFilter(django_filters_rest.FilterSet):
     provider_type = django_filters_rest.CharFilter(field_name="type__value", lookup_expr="iexact")
     provider_type__in = CharInFilter(field_name="type__value", lookup_expr="in")
@@ -666,20 +671,20 @@ class RouteFilter(django_filters_rest.FilterSet):
     def filter_by_provider(self, queryset, name, value):
         ids = self._uuids(value)
         return queryset.filter(
-            Q(provider__id__in=ids) | Q(provider__isnull=True, data_providers__id__in=ids)
+            Q(provider__id__in=ids) | Q(**UNTOUCHED_LEGACY, data_providers__id__in=ids)
         ).distinct()
 
     def filter_by_destination(self, queryset, name, value):
         ids = self._uuids(value)
         return queryset.filter(
-            Q(destination__id__in=ids) | Q(destination__isnull=True, destinations__id__in=ids)
+            Q(destination__id__in=ids) | Q(**UNTOUCHED_LEGACY, destinations__id__in=ids)
         ).distinct()
 
     def filter_by_destination_url(self, queryset, name, value):
         urls = self._as_list(value)
         return queryset.filter(
             Q(destination__base_url__in=urls)
-            | Q(destination__isnull=True, destinations__base_url__in=urls)
+            | Q(**UNTOUCHED_LEGACY, destinations__base_url__in=urls)
         ).distinct()
 
 

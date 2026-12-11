@@ -78,25 +78,30 @@ def listed_provider_ids():
     )
 
 
-def provider_originals(provider_id):
-    """The provider's out-routes that are not returns, oldest first."""
+def provider_originals(provider_id, user=None):
+    """The provider's out-routes that are not returns, oldest first. With a user, only the
+    ones that user may see."""
+    routes = arrows().filter(provider_id=provider_id)
+    if user is not None:
+        routes = routes.filter(pk__in=get_user_routes_qs(user).values("pk"))
     return (
-        with_return_of(arrows().filter(provider_id=provider_id))
+        with_return_of(routes)
         .filter(return_of_id__isnull=True)
         .select_related("configuration")
         .order_by("created_at", "id")
     )
 
 
-def settings_for_new_route(provider, destination):
+def settings_for_new_route(provider, destination, user):
     """A configuration carrying a copy of the provider's shared settings for a route about
     to be created, or None. A return route (the opposite arrow already exists) and a draft
-    get nothing."""
+    get nothing. Settings carry credentials, so they are copied only from routes the user
+    may see."""
     if provider is None or destination is None:
         return None
     if arrows().filter(provider=destination, destination=provider).exists():
         return None
-    for route in provider_originals(provider.pk):
+    for route in provider_originals(provider.pk, user):
         settings = shared_settings(route.configuration)
         if settings:
             return RouteConfiguration.objects.create(data=settings)
@@ -112,17 +117,18 @@ def auto_route_name(provider_name, destination_name):
 
 
 def display_route_name(route, visible_ids):
-    """The route's name, without another organization's integration name. Only the automatic
-    name is rewritten: a name somebody typed is theirs."""
-    provider, destination = route.provider, route.destination
-    if not (provider and destination) or route.name != auto_route_name(provider.name, destination.name):
+    """The route's name, without another organization's integration name. A generated name is
+    rebuilt from the current end names, hiding the ones the user cannot see; a name somebody
+    typed is theirs."""
+    if not route.name_is_auto:
         return route.name
-    if provider.pk in visible_ids and destination.pk in visible_ids:
-        return route.name
-    return auto_route_name(
-        provider.name if provider.pk in visible_ids else HIDDEN_END_NAME,
-        destination.name if destination.pk in visible_ids else HIDDEN_END_NAME,
-    )
+
+    def shown(integration):
+        if integration is None:
+            return None
+        return integration.name if integration.pk in visible_ids else HIDDEN_END_NAME
+
+    return auto_route_name(shown(route.provider), shown(route.destination))
 
 
 def visible_integration_ids(user, integration_ids):

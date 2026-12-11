@@ -688,3 +688,97 @@ def test_rollback_command_refuses_when_arrows_were_made_after_the_migration_unle
 
     call_command("migrate_routes_to_pairs", "--rollback", "--force", stdout=io.StringIO())
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+
+
+def test_a_default_route_arrow_that_is_disabled_later_fails_validation(
+    make_provider, make_destination, make_route
+):
+    provider, d1 = make_provider(), make_destination()
+    default = make_route([provider], [d1])
+    set_default(provider, default)
+    migrate()
+    Route.objects.filter(pk=arrow(provider, d1).pk).update(enabled=False)
+
+    result = route_graph.validate()
+
+    assert not result.ok
+    assert result.missing == [(str(provider.pk), str(d1.pk))]
+    assert result.expected_disabled == []
+
+
+def test_a_list_filter_covers_the_providers_of_its_sources_even_with_no_stored_scope(
+    make_provider, make_destination, make_route
+):
+    provider, other, d1 = make_provider(), make_provider(), make_destination()
+    route = make_route([provider, other], [d1])
+    set_default(provider, route)
+    set_default(other, route)
+    source = Source.objects.create(integration=provider, external_id="collar-1")
+    legacy = SourceFilter.objects.create(
+        type="list", mode="whitelist", routing_rule=route, destination=d1
+    )
+    legacy.sources.add(source)
+
+    migrate()
+
+    assert list(SourceFilter.objects.get(routing_rule=arrow(provider, d1)).sources.all()) == [source]
+    assert not SourceFilter.objects.filter(routing_rule=arrow(other, d1)).exists()
+
+
+def test_a_list_filter_with_no_sources_and_no_scope_restricts_nobody(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    route = make_route([provider], [d1, d2])
+    set_default(provider, route)
+    SourceFilter.objects.create(type="list", mode="whitelist", routing_rule=route, destination=d1)
+
+    migrate()
+
+    assert not SourceFilter.objects.filter(routing_rule=arrow(provider, d1)).exists()
+    assert route_graph.validate().ok
+
+
+def test_rollback_without_a_migration_resumes_no_task(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    set_default(provider_lotek_panthera, make_route([provider_lotek_panthera], [make_destination()]))
+    _set_task(pull_task, False)
+
+    route_graph.rollback()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_rollback_does_not_resume_a_task_an_admin_paused_before_the_migration(
+    pull_task, provider_lotek_panthera, make_destination, make_route
+):
+    d1 = make_destination()
+    set_default(provider_lotek_panthera, make_route([provider_lotek_panthera], [d1]))
+    _set_task(pull_task, False)
+    migrate()
+
+    route_graph.rollback()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_a_destination_filter_ignores_the_rollback_rows_of_a_migrated_arrow(
+    make_provider, make_destination, make_route
+):
+    from integrations.filters import RouteFilter
+
+    provider, d1 = make_provider(), make_destination()
+    route = make_route([provider], [d1])
+    set_default(provider, route)
+    migrate()
+    migrated = arrow(provider, d1)
+    Route.objects.filter(pk=migrated.pk).update(destination=None)
+
+    matched = RouteFilter(
+        data={"destination": str(d1.pk)}, queryset=Route.objects.all()
+    ).qs
+
+    assert migrated not in matched

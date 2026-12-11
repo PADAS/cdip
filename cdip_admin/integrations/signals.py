@@ -1,8 +1,12 @@
 import logging
+from contextlib import contextmanager
 
+from django.db import transaction
 from django.db.models import QuerySet
-from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete
+from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete, pre_save
 from django.dispatch import receiver
+
+from integrations.tasks import recreate_and_send_movebank_permissions_csv_file
 
 from .models.v2 import (
     Integration,
@@ -15,6 +19,22 @@ from .models.v2 import (
 )
 
 logger = logging.getLogger(__name__)
+
+PAUSED_BY_ROUTE_MIGRATION = "[paused by route migration]"
+
+_route_sync_suspended = False
+
+
+@contextmanager
+def route_sync_suspended():
+    """The migration and its rollback move routes in bulk and settle pull tasks themselves,
+    so the per-route receivers must not resume a task an admin paused."""
+    global _route_sync_suspended
+    previous, _route_sync_suspended = _route_sync_suspended, True
+    try:
+        yield
+    finally:
+        _route_sync_suspended = previous
 
 
 # IntegrationAction post-save backfill lives on the model itself
@@ -78,7 +98,9 @@ def _sync_pull_tasks(integration):
 
 
 def pause_idle_pull_tasks(integration_ids):
-    """Pause the pull tasks of providers that no longer have routing rules. Never resumes one."""
+    """Pause the pull tasks of providers that no longer have routing rules and return the
+    tasks paused. Never resumes one."""
+    paused = []
     for integration in Integration.objects.filter(pk__in=set(integration_ids)):
         if not integration.routing_rules.exists():
             for config in integration.periodic_pull_action_configurations:
@@ -86,25 +108,52 @@ def pause_idle_pull_tasks(integration_ids):
                 if task and task.enabled:
                     task.enabled = False
                     task.save()
+                    paused.append(task)
+    return paused
+
+
+def _graph_state(route):
+    return route.provider_id, route.destination_id, route.enabled
+
+
+@receiver(pre_save, sender=Route)
+def remember_graph_state(sender, instance, raw=False, **kwargs):
+    instance._graph_state_before = None
+    if raw or instance._state.adding:
+        return
+    row = Route.objects.filter(pk=instance.pk).only("provider_id", "destination_id", "enabled").first()
+    if row:
+        instance._graph_state_before = _graph_state(row)
+
+
+def _refresh_movebank_permissions(destination_id):
+    if destination_id and Integration.objects.get(pk=destination_id).is_mb_site:
+        transaction.on_commit(lambda: recreate_and_send_movebank_permissions_csv_file.delay())
 
 
 @receiver(post_save, sender=Route)
-def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, update_fields=None, **kwargs):
-    if raw or not instance.provider_id:
+def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, **kwargs):
+    if raw or _route_sync_suspended:
         return
-    # a partial save that leaves the pair and `enabled` alone must not undo a task an admin paused
-    if update_fields is not None and not {"enabled", "provider", "destination"} & set(update_fields):
+    before = getattr(instance, "_graph_state_before", None)
+    if before == _graph_state(instance):
+        # a metadata edit must not resume a task an admin paused
         return
-    _sync_pull_tasks(Integration.objects.get(pk=instance.provider_id))
+    if instance.provider_id:
+        _sync_pull_tasks(Integration.objects.get(pk=instance.provider_id))
+    # an arrow has no RouteDestination row, so the Movebank hook on that model never fires
+    if instance.enabled and (before is None or before[1] != instance.destination_id or not before[2]):
+        _refresh_movebank_permissions(instance.destination_id)
 
 
 @receiver(post_delete, sender=Route)
 def sync_pull_tasks_on_arrow_deleted(sender, instance, **kwargs):
-    if not instance.provider_id:
+    if not instance.provider_id or _route_sync_suspended:
         return
-    integration = Integration.objects.filter(pk=instance.provider_id).first()
-    if integration:  # gone when the delete cascaded from the integration itself
-        _sync_pull_tasks(integration)
+    # a delete never adds routing rules, so it can only pause
+    pause_idle_pull_tasks([instance.provider_id])
+    if instance.enabled and Integration.objects.filter(pk=instance.destination_id).exists():
+        _refresh_movebank_permissions(instance.destination_id)
 
 
 # ---------------------------------------------------------------------------

@@ -29,6 +29,12 @@ class RouteSearchFilter(CustomizableSearchFilter):
     _LOOKUPS = {"^": "istartswith", "=": "iexact"}
 
     def _guard(self, field_name, visible):
+        if field_name == "name":
+            # a generated name carries both end names
+            return Q(name_is_auto=False) | (
+                (Q(provider__isnull=True) | Q(provider__in=visible))
+                & (Q(destination__isnull=True) | Q(destination__in=visible))
+            )
         if field_name.startswith("provider__"):
             return Q(provider__in=visible)
         if field_name.startswith("destination__"):

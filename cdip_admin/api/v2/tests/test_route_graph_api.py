@@ -927,7 +927,7 @@ def test_an_automatic_name_does_not_show_an_integration_the_user_cannot_see(
     api_client, org_admin_user, organization, other_organization, make_node, make_arrow
 ):
     mine, theirs = make_node(organization), make_node(other_organization)
-    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name))
+    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name), name_is_auto=True)
     api_client.force_authenticate(org_admin_user)
 
     listed = next(r for r in rows(listing(api_client, org_admin_user)) if r["id"] == str(route.id))
@@ -944,7 +944,7 @@ def test_an_automatic_name_is_kept_for_those_who_see_both_ends_and_a_typed_name_
     api_client, org_admin_user, superuser, organization, other_organization, make_node, make_arrow
 ):
     mine, theirs, third = make_node(organization), make_node(other_organization), make_node(organization)
-    automatic = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name))
+    automatic = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name), name_is_auto=True)
     typed = make_arrow(mine, third, name=f"{third.name} secret plan")
 
     as_superuser = {r["id"]: r["name"] for r in rows(listing(api_client, superuser))}
@@ -1042,7 +1042,7 @@ def test_an_integration_of_another_organization_is_only_an_id_in_a_route_row(
     api_client, org_admin_user, organization, other_organization, make_node, make_arrow
 ):
     mine, theirs = make_node(organization), make_node(other_organization)
-    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name))
+    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name), name_is_auto=True)
     api_client.force_authenticate(org_admin_user)
 
     listed = next(r for r in rows(listing(api_client, org_admin_user)) if r["id"] == str(route.id))
@@ -1423,3 +1423,100 @@ def test_an_unmigrated_route_cannot_be_switched_off(api_client, org_admin_user, 
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content
     assert "enabled" in response.json()
+
+
+def test_search_does_not_match_a_generated_name_but_matches_a_typed_one(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs = make_node(organization, "Mine"), make_node(other_organization, "Hidden-Name")
+    make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name), name_is_auto=True)
+    make_arrow(make_node(organization), make_node(organization), name="Hidden-Name plan")
+
+    found = rows(listing(api_client, org_admin_user, search="Hidden-Name"))
+
+    assert [r["name"] for r in found] == ["Hidden-Name plan"]
+
+
+def test_a_patch_response_does_not_show_the_name_of_a_hidden_end(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs = make_node(organization), make_node(other_organization)
+    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name), name_is_auto=True)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.patch(routes_url(route.id), {"notes": "n"}, format="json")
+
+    assert response.status_code == status.HTTP_200_OK, response.content
+    assert theirs.name not in response.json()["name"]
+    assert response.json()["name"] == f"{mine.name} → (hidden)"
+
+
+def test_renaming_a_hidden_end_does_not_expose_its_previous_name(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, theirs = make_node(organization), make_node(other_organization)
+    old_name = theirs.name
+    route = make_arrow(mine, theirs, name=auto_route_name(mine.name, theirs.name), name_is_auto=True)
+    Integration.objects.filter(pk=theirs.pk).update(name="Renamed")
+    api_client.force_authenticate(org_admin_user)
+
+    detail = api_client.get(routes_url(route.id)).json()
+
+    assert old_name not in detail["name"] and "Renamed" not in detail["name"]
+
+
+def test_a_typed_name_survives_a_patch_and_stays_typed(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b = make_node(organization), make_node(organization)
+    route = make_arrow(a, b, name=auto_route_name(a.name, b.name), name_is_auto=True)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.patch(routes_url(route.id), {"name": "Our name"}, format="json")
+
+    assert response.status_code == status.HTTP_200_OK, response.content
+    route.refresh_from_db()
+    assert route.name == "Our name" and not route.name_is_auto
+
+
+def test_a_new_out_route_does_not_copy_settings_from_a_route_the_user_cannot_see(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    provider, foreign_dest, m = make_node(organization), make_node(other_organization), make_node(organization)
+    make_arrow(
+        provider, foreign_dest, owner=other_organization,
+        configuration=RouteConfiguration.objects.create(data={"token": "secret"}),
+    )
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.post(
+        routes_url(), {"provider": str(provider.id), "destination": str(m.id)}, format="json"
+    )
+
+    assert response.status_code == status.HTTP_201_CREATED, response.content
+    assert Route.objects.get(pk=response.json()["id"]).configuration is None
+
+
+def test_a_route_with_no_endpoint_is_rejected_with_400(
+    api_client, org_admin_user, organization
+):
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.post(
+        routes_url(), {"owner": str(organization.id), "provider": None, "destination": None}, format="json"
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content
+
+
+def test_clearing_the_only_end_of_an_api_draft_is_rejected(
+    api_client, org_admin_user, organization, make_node
+):
+    provider = make_node(organization)
+    api_client.force_authenticate(org_admin_user)
+    created = api_client.post(routes_url(), {"provider": str(provider.id)}, format="json")
+    assert created.status_code == status.HTTP_201_CREATED, created.content
+
+    response = api_client.patch(routes_url(created.json()["id"]), {"provider": None}, format="json")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content

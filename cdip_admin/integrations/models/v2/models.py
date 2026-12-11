@@ -358,7 +358,7 @@ class Integration(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
             HealthCheckSettings.objects.get_or_create(integration=self)
         else:  # Updated
             if self.tracker.has_changed("enabled"):
-                if self.is_used_as_provider:
+                if self.routing_rules.exists():
                     # Disable/Enable related periodic tasks for pull actions
                     for config in self.periodic_pull_action_configurations:
                         if config.periodic_task:
@@ -583,7 +583,7 @@ class IntegrationConfiguration(ChangeLogMixin, UUIDAbstractModel, TimestampedMod
             periodic_task_params = {
                 "name": task_name,
                 "task": "integrations.tasks.run_integration",
-                "enabled": self.integration.is_used_as_provider,  # Disable pull action trigger until used as provider
+                "enabled": self.integration.enabled and self.integration.routing_rules.exists(),  # Disable pull action trigger until used as provider
                 "kwargs": json.dumps({
                     "integration_id": str(self.integration_id),
                     "action_id": self.action.value,
@@ -831,6 +831,9 @@ class Route(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
     )
     enabled = models.BooleanField(default=True)
     notes = models.TextField(blank=True)
+    # The name was generated from the end names, not typed: it is rebuilt on read, so a
+    # renamed integration never leaves its old name behind, and masked where an end is hidden.
+    name_is_auto = models.BooleanField(default=False)
     # What the migration replaced, so it can be reversed: the legacy route this
     # arrow came from and the configuration it had before being trimmed.
     legacy_route_id = models.UUIDField(null=True, blank=True, editable=False)

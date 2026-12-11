@@ -181,12 +181,22 @@ def build_plan() -> Plan:
     return plan
 
 
+def _filter_coverage(legacy_filter):
+    """Providers a legacy list filter restricts: its stored scope plus the providers of its
+    sources. A filter with neither restricts nobody."""
+    covered = {str(pk) for pk in legacy_filter.covered_providers.values_list("pk", flat=True)}
+    covered |= {
+        str(pk)
+        for pk in legacy_filter.sources.values_list("integration_id", flat=True)
+    }
+    return covered
+
+
 def _copy_filters(source_route, new_route, provider, destination):
     for legacy in SourceFilter.objects.filter(
         routing_rule=source_route, destination=destination
     ):
-        covered = set(legacy.covered_providers.values_list("pk", flat=True))
-        if covered and provider.pk not in covered:
+        if str(provider.pk) not in _filter_coverage(legacy):
             continue
         sources = list(legacy.sources.filter(integration=provider))
         copied = SourceFilter.objects.create(
@@ -210,8 +220,15 @@ def _keep_age(route, created_at):
     Route.objects.filter(pk=route.pk).update(created_at=created_at)
 
 
-@transaction.atomic
 def apply_plan(plan: Plan, allow_unmigrated: bool = False):
+    from integrations.signals import route_sync_suspended
+
+    with route_sync_suspended():
+        _apply_plan(plan, allow_unmigrated)
+
+
+@transaction.atomic
+def _apply_plan(plan: Plan, allow_unmigrated: bool):
     if plan.unmigrated and not allow_unmigrated:
         raise RuntimeError(
             f"{len(plan.unmigrated)} route(s) hold a pair whose provider is also its destination, "
@@ -285,6 +302,7 @@ def apply_plan(plan: Plan, allow_unmigrated: bool = False):
             route = Route.objects.create(
                 owner=source_route.owner,
                 name=auto_route_name(provider.name, destination.name),
+                name_is_auto=True,
                 additional=copy.deepcopy(source_route.additional),
                 configuration=configuration,
                 provider=provider,
@@ -301,11 +319,15 @@ def apply_plan(plan: Plan, allow_unmigrated: bool = False):
     reused |= {d.route_id for d in plan.drafts if d.reuse}
     Route.objects.filter(pk__in=source_ids - reused).update(superseded=True)
     # `update` sends no signal: a provider whose pairs all migrated disabled no longer delivers
-    from integrations.signals import pause_idle_pull_tasks
+    from integrations.signals import PAUSED_BY_ROUTE_MIGRATION, pause_idle_pull_tasks
 
-    pause_idle_pull_tasks(
+    paused = pause_idle_pull_tasks(
         RouteProvider.objects.filter(route_id__in=source_ids).values_list("integration_id", flat=True)
     )
+    # rollback resumes only the tasks paused here, not the ones an admin had paused before
+    for task in paused:
+        task.description = f"{task.description} {PAUSED_BY_ROUTE_MIGRATION}".strip()
+        task.save()
 
 
 def arrows_created_since_migration():
@@ -315,9 +337,18 @@ def arrows_created_since_migration():
     ).count()
 
 
-@transaction.atomic
 def rollback():
     """Put every legacy row back and drop what the migration created."""
+    from integrations.signals import route_sync_suspended
+
+    with route_sync_suspended():
+        _rollback()
+
+
+@transaction.atomic
+def _rollback():
+    if not Route.objects.filter(legacy_route_id__isnull=False).exists():
+        return
     Route.objects.filter(superseded=True).update(superseded=False)
     arrows = list(Route.objects.filter(legacy_route_id__isnull=False))
     made_by_migration = {
@@ -341,12 +372,20 @@ def rollback():
     RouteConfiguration.objects.filter(pk__in=made_by_migration).delete()
     # `apply_plan` paused the pull tasks of providers left without routes; the restored routes
     # (saved with no provider, so no signal) give them routing rules again
-    from integrations.signals import _sync_pull_tasks
+    from integrations.signals import PAUSED_BY_ROUTE_MIGRATION, _sync_pull_tasks
 
     for integration in Integration.objects.filter(
         pk__in=RouteProvider.objects.values("integration_id")
     ):
-        _sync_pull_tasks(integration)
+        resumed = False
+        for config in integration.periodic_pull_action_configurations:
+            task = config.periodic_task
+            if task and PAUSED_BY_ROUTE_MIGRATION in task.description:
+                task.description = task.description.replace(PAUSED_BY_ROUTE_MIGRATION, "").strip()
+                task.save()
+                resumed = True
+        if resumed:
+            _sync_pull_tasks(integration)
 
 
 # --- validation ---------------------------------------------------------------
@@ -357,8 +396,7 @@ def _filters_signature(route, destination_id, provider_id):
     for f in SourceFilter.objects.filter(
         routing_rule=route, destination_id=destination_id
     ):
-        covered = set(str(p) for p in f.covered_providers.values_list("pk", flat=True))
-        if covered and str(provider_id) not in covered:
+        if str(provider_id) not in _filter_coverage(f):
             continue
         rows.append(
             (
@@ -456,6 +494,17 @@ def validate() -> Validation:
             provider__isnull=False, destination__isnull=False, enabled=False
         ).values_list("provider_id", "destination_id")
     }
+    default_route_of = dict(
+        Integration.objects.filter(default_route__isnull=False).values_list("pk", "default_route_id")
+    )
+    destinations_of = defaultdict(set)
+    for route_id, destination_id in RouteDestination.objects.values_list("route_id", "integration_id"):
+        destinations_of[route_id].add(destination_id)
+    default_destinations = {
+        (str(provider_id), str(destination_id))
+        for provider_id, route_id in default_route_of.items()
+        for destination_id in destinations_of[route_id]
+    }
     for provider_id in sorted(provider_ids):
         result.providers += 1
         before = legacy_deliveries(provider_id)
@@ -463,7 +512,8 @@ def validate() -> Validation:
         for destination_id in before.keys() | after.keys():
             key = (provider_id, destination_id)
             if destination_id not in after:
-                if key in disabled:
+                # only a pair outside the default route migrates disabled on purpose
+                if key in disabled and key not in default_destinations:
                     result.expected_disabled.append(key)
                 else:
                     result.missing.append(key)

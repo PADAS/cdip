@@ -1712,6 +1712,11 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         if instance.is_graph_row:
             data["data_providers"] = [str(i.pk) for i in instance.effective_providers()]
             data["destinations"] = [str(i.pk) for i in instance.effective_destinations()]
+            user = getattr(self.context.get("request"), "user", None)
+            ends = [i for i in (instance.provider, instance.destination) if i]
+            if user is not None and ends:
+                visible = provider_views.visible_integration_ids(user, [i.pk for i in ends])
+                data["name"] = provider_views.display_route_name(instance, visible)
         return data
 
     def _validate_graph_shape(self, attrs: dict) -> dict:
@@ -1746,6 +1751,15 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         destination = (
             attrs["destination"] if "destination" in attrs else getattr(instance, "destination", None)
         )
+        # a draft keeps its graph identity through the end it has; clearing the last one would
+        # leave a row that looks like an unmigrated legacy route. A migrated draft with no end
+        # (legacy_route_id set) keeps its marker.
+        if provider is None and destination is None and not (
+            instance is not None and instance.legacy_route_id
+        ):
+            raise drf_exceptions.ValidationError(
+                "A route needs at least a provider or a destination."
+            )
         if provider is not None and provider == destination:
             raise drf_exceptions.ValidationError("A route cannot connect an integration to itself.")
         complete = provider is not None and destination is not None
@@ -1772,6 +1786,14 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
                 attrs["name"] = provider_views.auto_route_name(
                     provider.name if provider else None, destination.name if destination else None
                 )
+                attrs["name_is_auto"] = True
+        elif "name" in attrs:
+            if attrs["name"] != instance.name:
+                attrs["name_is_auto"] = False
+        elif instance.name_is_auto and ("provider" in attrs or "destination" in attrs):
+            attrs["name"] = provider_views.auto_route_name(
+                provider.name if provider else None, destination.name if destination else None
+            )
         return attrs
 
     def validate(self, attrs: dict) -> dict:
@@ -1846,8 +1868,11 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         if "configuration" not in validated_data:
             # A new out-route starts from the provider's shared settings; a return route
             # keeps its own, so it gets none.
+            request = self.context.get("request")
             inherited = provider_views.settings_for_new_route(
-                validated_data.get("provider"), validated_data.get("destination")
+                validated_data.get("provider"),
+                validated_data.get("destination"),
+                getattr(request, "user", None),
             )
             if inherited:
                 validated_data["configuration"] = inherited
