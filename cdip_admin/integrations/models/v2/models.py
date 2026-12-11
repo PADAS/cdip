@@ -409,7 +409,8 @@ class Integration(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
     def routing_rules(self):
         """What routing delivers for this provider: its enabled arrows plus the legacy
         routes that have not been migrated. Disabled arrows and drafts never deliver, and
-        a migrated legacy row is replaced by its arrows."""
+        a migrated legacy row is replaced by its arrows. Oldest first: cdip-routing keeps this
+        order to pick the route that wins a destination two routes reach."""
         arrows = Q(provider=self, destination__isnull=False, enabled=True)
         legacy = Q(
             data_providers=self,
@@ -417,7 +418,7 @@ class Integration(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
             legacy_route_id__isnull=True,
             superseded=False,
         )
-        return Route.objects.filter(arrows | legacy).distinct()
+        return Route.objects.filter(arrows | legacy).distinct().order_by("created_at", "id")
 
     @property
     def is_used_as_provider(self):

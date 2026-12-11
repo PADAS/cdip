@@ -4,8 +4,10 @@
 Rows are created directly so each test starts from the exact graph it describes.
 """
 import uuid
+from datetime import timedelta
 
 import pytest
+from django.utils import timezone
 from django.urls import reverse
 from rest_framework import status
 
@@ -544,6 +546,22 @@ def test_connection_serves_only_enabled_arrows_as_routing_rules(
     assert response.status_code == status.HTTP_200_OK, response.content
     assert [r["id"] for r in response.json()["routing_rules"]] == [str(on.id)]
     assert [d["id"] for d in response.json()["destinations"]] == [str(b.id)]
+
+
+def test_connection_lists_routing_rules_oldest_route_first(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b, c, d = (make_node(organization) for _ in range(4))
+    routes = [make_arrow(a, b), make_arrow(a, c), make_arrow(a, d)]
+    # created in one order, aged in the reverse: the first is the oldest
+    for age, route in enumerate(reversed(routes)):
+        Route.objects.filter(pk=route.pk).update(created_at=timezone.now() - timedelta(days=age))
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.get(reverse("connections-detail", kwargs={"pk": a.id}))
+
+    assert response.status_code == status.HTTP_200_OK, response.content
+    assert [r["id"] for r in response.json()["routing_rules"]] == [str(r.id) for r in routes]
 
 
 def test_an_arrow_is_served_with_one_provider_one_destination_and_its_own_configuration(
