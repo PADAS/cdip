@@ -38,3 +38,27 @@ class FilterSourcesPagination(ProxyPagination):
         "page": _FilterSourcesPageNumber,
         "cursor": _FilterSourcesCursor,
     }
+
+
+class _ProviderViewsLimitOffset(LimitOffsetPagination):
+    default_limit = 20
+    max_limit = 100
+
+
+class _ProviderViewsPageNumber(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class ProviderViewsPagination(ProxyPagination):
+    """The provider list keeps the house ``?pager=`` choice, without the cursor pager. A page
+    is a number of providers, not of routes, ordered by provider name (or by ``ordering``: name,
+    owner__name, type__name) and then id, so a page never splits a provider and ``count``
+    is the number of providers."""
+
+    default_pager = _ProviderViewsLimitOffset
+    pager_mapping = {
+        "limit": _ProviderViewsLimitOffset,
+        "page": _ProviderViewsPageNumber,
+    }

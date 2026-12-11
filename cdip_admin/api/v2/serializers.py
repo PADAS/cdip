@@ -15,6 +15,7 @@ from integrations.models import IntegrationConfiguration, IntegrationType, Integ
     get_user_integrations_qs, \
     GundiTrace, WebhookConfiguration, IntegrationWebhook, IntegrationStatus, ConnectionStatus, \
     AmbiguousDefaultRouteError
+from integrations import provider_views
 from integrations.utils import register_integration_type_in_kong
 from organizations.models import Organization
 from django.conf import settings
@@ -610,13 +611,21 @@ class IntegrationRetrieveFullSerializer(serializers.ModelSerializer):
             "status_details",
         )
 
+    @staticmethod
+    def _integration_status(obj):
+        # A view that select_related("...status") has it already; otherwise it is created
+        # on first read, as before.
+        try:
+            return obj.status
+        except IntegrationStatus.DoesNotExist:
+            integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
+            return integration_status
+
     def get_status(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status
+        return self._integration_status(obj).status
 
     def get_status_details(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status_details
+        return self._integration_status(obj).status_details
 
 
 class IntegrationConfigurationCreateUpdateSerializer(serializers.ModelSerializer):
@@ -806,13 +815,21 @@ class IntegrationSummarySerializer(serializers.ModelSerializer):
         model = Integration
         fields = ("id", "name", "owner", "type", "base_url", "status", "status_details", )
 
+    @staticmethod
+    def _integration_status(obj):
+        # A view that select_related("...status") has it already; otherwise it is created
+        # on first read.
+        try:
+            return obj.status
+        except IntegrationStatus.DoesNotExist:
+            integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
+            return integration_status
+
     def get_status(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status
+        return self._integration_status(obj).status
 
     def get_status_details(self, obj):
-        integration_status, _ = IntegrationStatus.objects.get_or_create(integration=obj)
-        return integration_status.status_details
+        return self._integration_status(obj).status_details
 
 
 class IntegrationURLSerializer(serializers.ModelSerializer):
@@ -1199,7 +1216,7 @@ class SourceFilterCreateUpdateSerializer(serializers.ModelSerializer):
         return self.context["route"]
 
     def validate_destination(self, value):
-        if not self._route.destinations.filter(id=value.id).exists():
+        if not self._route.effective_destinations().filter(id=value.id).exists():
             raise drf_exceptions.ValidationError(
                 "This destination is not one of the route's destinations."
             )
@@ -1209,7 +1226,7 @@ class SourceFilterCreateUpdateSerializer(serializers.ModelSerializer):
         # An empty list is legal only when the rule still covers providers —
         # that cross-field rule lives in validate(). The cap is enforced by the
         # field itself, before the ids resolve.
-        provider_ids = set(self._route.data_providers.values_list("id", flat=True))
+        provider_ids = set(self._route.effective_providers().values_list("id", flat=True))
         # Reported by id, not by external_id: source_ids resolves against every Source in
         # the system, so echoing the device identifier would hand a caller the name of a
         # device in another organization.
@@ -1253,7 +1270,7 @@ class SourceFilterCreateUpdateSerializer(serializers.ModelSerializer):
         requested_scope = attrs.get("provider_ids")
         submitted_sources = attrs.get("sources")
         if requested_scope is not None:
-            route_providers = set(self._route.data_providers.values_list("id", flat=True))
+            route_providers = set(self._route.effective_providers().values_list("id", flat=True))
             strangers = sorted(str(p.id) for p in requested_scope if p.id not in route_providers)
             if strangers:
                 raise drf_exceptions.ValidationError({
@@ -1591,10 +1608,30 @@ class PKRelatedOrNestedField(serializers.PrimaryKeyRelatedField):
         return super().to_internal_value(data=data)  # It's PK Related Field
 
 
+class RoutePairConflict(drf_exceptions.APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_code = "route_pair_exists"
+    default_detail = "A route from this provider to this destination already exists."
+
+
 class RouteCreateUpdateSerializer(serializers.ModelSerializer):
+    """A route is an arrow: `provider` and `destination`. One that still lacks an end is a
+    draft, stored with `enabled=false`. `data_providers` and `destinations` keep working
+    for legacy routes that have not been migrated; a route is never written both ways."""
+
     id = serializers.UUIDField(read_only=True)
-    data_providers = serializers.PrimaryKeyRelatedField(many=True, queryset=Integration.objects.all())
-    destinations = serializers.PrimaryKeyRelatedField(many=True, queryset=Integration.objects.all())
+    provider = serializers.PrimaryKeyRelatedField(
+        queryset=Integration.objects.all(), required=False, allow_null=True
+    )
+    destination = serializers.PrimaryKeyRelatedField(
+        queryset=Integration.objects.all(), required=False, allow_null=True
+    )
+    data_providers = serializers.PrimaryKeyRelatedField(
+        many=True, queryset=Integration.objects.all(), required=False
+    )
+    destinations = serializers.PrimaryKeyRelatedField(
+        many=True, queryset=Integration.objects.all(), required=False
+    )
     configuration = PKRelatedOrNestedField(
         queryset=RouteConfiguration.objects.all(),
         required=False,
@@ -1607,12 +1644,21 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "owner",
+            "provider",
+            "destination",
+            "enabled",
+            "notes",
             "data_providers",
             "destinations",
             "configuration",
             "additional",
             # "filters"  # ToDo: Support "filters" or "rules"
         )
+        # Derived from the provider (or destination) when omitted.
+        extra_kwargs = {"name": {"required": False}, "owner": {"required": False}}
+        # DRF would turn the unique pair into a validator that requires both ends, which
+        # drafts do not have; _validate_graph_shape checks the pair and answers 409.
+        validators = []
 
     def _validate_integrations_selection(self, integration_ids):
         user = self.context.get("request").user
@@ -1625,6 +1671,16 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
                 detail=f"You don't have enough privileges in at least one of the selected destinations"
             )
         return integration_ids
+
+    def validate_provider(self, value):
+        if value is not None:
+            self._validate_integrations_selection(integration_ids=[value])
+        return value
+
+    def validate_destination(self, value):
+        if value is not None:
+            self._validate_integrations_selection(integration_ids=[value])
+        return value
 
     def validate_data_providers(self, value):
         # Check if the user is allowed to manage the selected data providers
@@ -1651,8 +1707,98 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         nested.is_valid(raise_exception=True)
         return nested
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.is_graph_row:
+            data["data_providers"] = [str(i.pk) for i in instance.effective_providers()]
+            data["destinations"] = [str(i.pk) for i in instance.effective_destinations()]
+            user = getattr(self.context.get("request"), "user", None)
+            ends = [i for i in (instance.provider, instance.destination) if i]
+            if user is not None and ends:
+                visible = provider_views.visible_integration_ids(user, [i.pk for i in ends])
+                data["name"] = provider_views.display_route_name(instance, visible)
+        return data
+
+    def _validate_graph_shape(self, attrs: dict) -> dict:
+        graph_input = "provider" in attrs or "destination" in attrs
+        legacy_input = "data_providers" in attrs or "destinations" in attrs
+        instance = self.instance
+        if graph_input and legacy_input:
+            raise drf_exceptions.ValidationError(
+                "Send provider and destination, or data_providers and destinations, not both."
+            )
+        if instance is None and not (graph_input or legacy_input):
+            raise drf_exceptions.ValidationError(
+                "A route needs at least a provider or a destination."
+            )
+        if instance is not None and instance.is_graph_row and legacy_input:
+            raise drf_exceptions.ValidationError(
+                "This route has one provider and one destination: use provider and destination."
+            )
+        if instance is not None and not instance.is_graph_row and graph_input:
+            raise drf_exceptions.ValidationError(
+                "This route has not been migrated: use data_providers and destinations."
+            )
+        if legacy_input or (instance is not None and not instance.is_graph_row):
+            # routing ignores `enabled` on an unmigrated route: storing False would only mislead
+            if attrs.get("enabled") is False:
+                raise drf_exceptions.ValidationError(
+                    {"enabled": "This route has not been migrated and cannot be switched off."}
+                )
+            return attrs
+
+        provider = attrs["provider"] if "provider" in attrs else getattr(instance, "provider", None)
+        destination = (
+            attrs["destination"] if "destination" in attrs else getattr(instance, "destination", None)
+        )
+        # a draft keeps its graph identity through the end it has; clearing the last one would
+        # leave a row that looks like an unmigrated legacy route. A migrated draft with no end
+        # (legacy_route_id set) keeps its marker.
+        if provider is None and destination is None and not (
+            instance is not None and instance.legacy_route_id
+        ):
+            raise drf_exceptions.ValidationError(
+                "A route needs at least a provider or a destination."
+            )
+        if provider is not None and provider == destination:
+            raise drf_exceptions.ValidationError("A route cannot connect an integration to itself.")
+        complete = provider is not None and destination is not None
+        if "enabled" in attrs:
+            enabled = attrs["enabled"]
+        else:
+            enabled = instance.enabled if instance is not None else complete
+            attrs["enabled"] = enabled
+        # The database cannot enforce this one: legacy rows default to enabled.
+        if enabled and not complete:
+            raise drf_exceptions.ValidationError(
+                {"enabled": "A route needs a provider and a destination before it can be enabled."}
+            )
+        if complete:
+            clash = Route.objects.filter(provider=provider, destination=destination)
+            if instance is not None:
+                clash = clash.exclude(pk=instance.pk)
+            if clash.exists():
+                raise RoutePairConflict()
+        if instance is None:
+            anchor = provider or destination
+            attrs.setdefault("owner", anchor.owner)
+            if not attrs.get("name"):
+                attrs["name"] = provider_views.auto_route_name(
+                    provider.name if provider else None, destination.name if destination else None
+                )
+                attrs["name_is_auto"] = True
+        elif "name" in attrs:
+            if attrs["name"] != instance.name:
+                attrs["name_is_auto"] = False
+        elif instance.name_is_auto and ("provider" in attrs or "destination" in attrs):
+            attrs["name"] = provider_views.auto_route_name(
+                provider.name if provider else None, destination.name if destination else None
+            )
+        return attrs
+
     def validate(self, attrs: dict) -> dict:
         attrs = super().validate(attrs)
+        attrs = self._validate_graph_shape(attrs)
         field_mappings = self._extract_field_mappings(attrs)
         if not field_mappings:
             return attrs
@@ -1685,12 +1831,20 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         Falls back to the stored values on the instance when the field isn't in
         ``attrs`` (the usual case for a partial update).
         """
+        fk_name = {"data_providers": "provider", "destinations": "destination"}[field_name]
+        if fk_name in attrs:
+            return {str(attrs[fk_name].id)} if attrs[fk_name] else set()
         provided = attrs.get(field_name)
         if provided is not None:
             return {str(item.id) for item in provided}
         if self.instance is None:
             return set()
-        return {str(item.id) for item in getattr(self.instance, field_name).all()}
+        effective = (
+            self.instance.effective_providers()
+            if fk_name == "provider"
+            else self.instance.effective_destinations()
+        )
+        return {str(item.id) for item in effective}
 
     @staticmethod
     def _materialize_configuration(value: Any) -> Any:
@@ -1710,12 +1864,27 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         }
 
     def create(self, validated_data: dict) -> Route:
-        return super().create(self._materialize_validated_data(validated_data))
+        validated_data = self._materialize_validated_data(validated_data)
+        if "configuration" not in validated_data:
+            # A new out-route starts from the provider's shared settings; a return route
+            # keeps its own, so it gets none.
+            request = self.context.get("request")
+            inherited = provider_views.settings_for_new_route(
+                validated_data.get("provider"),
+                validated_data.get("destination"),
+                getattr(request, "user", None),
+            )
+            if inherited:
+                validated_data["configuration"] = inherited
+        return super().create(validated_data)
 
     def update(self, instance: Route, validated_data: dict) -> Route:
         # Only an update that touches the route's own M2Ms can orphan a filter;
         # a name-only PATCH must not pay for (or race with) the prune.
-        shape_changed = "destinations" in validated_data or "data_providers" in validated_data
+        shape_changed = any(
+            key in validated_data
+            for key in ("destinations", "data_providers", "provider", "destination")
+        )
         with transaction.atomic():
             route = super().update(instance, self._materialize_validated_data(validated_data))
             if shape_changed:
@@ -1736,20 +1905,20 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         # overridden delete(), so a bulk delete would erase a whole rule - a larger
         # policy change than the membership edits that are audited - without a trace.
         for source_filter in route.source_filters.exclude(
-            destination__in=route.destinations.all()
+            destination__in=route.effective_destinations()
         ):
             source_filter.delete()
         for source_filter in route.source_filters.all():
             orphaned = list(
                 source_filter.sources.exclude(
-                    integration__in=route.data_providers.all()
+                    integration__in=route.effective_providers()
                 )
             )
             # A provider leaving the route leaves the rule's scope with it — unlike a
             # source-delete cascade, which empties the list but keeps the provider covered.
             off_route = list(
                 source_filter.covered_providers.exclude(
-                    id__in=route.data_providers.all()
+                    id__in=route.effective_providers()
                 )
             )
             if orphaned:
@@ -1766,24 +1935,98 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
                 )
 
 
+class _RouteListSerializer(serializers.ListSerializer):
+    """Looks up, once per page, which integrations the user can see, to keep another
+    organization's integrations out of the rows."""
+
+    def to_representation(self, data):
+        data = list(data)
+        user = getattr(self.context.get("request"), "user", None)
+        if user is not None:
+            ends = {i for r in data for i in (r.provider_id, r.destination_id) if i}
+            self.context["visible_integrations"] = provider_views.visible_integration_ids(user, ends)
+            self.context["checked_integrations"] = set(ends)
+        return super().to_representation(data)
+
+
 class RouteRetrieveFullSerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(read_only=True)
-    data_providers = IntegrationSummarySerializer(many=True)
-    destinations = IntegrationSummarySerializer(many=True)
+    # Lists with one element for an arrow, so clients (and cdip-routing) keep reading the
+    # same shape as before the route became one provider and one destination.
+    data_providers = serializers.SerializerMethodField()
+    destinations = serializers.SerializerMethodField()
+    provider = IntegrationSummarySerializer(read_only=True)
+    destination = IntegrationSummarySerializer(read_only=True)
     configuration = RouteConfigurationSerializer()
+    is_draft = serializers.BooleanField(read_only=True)
+    return_of = serializers.SerializerMethodField()
 
     class Meta:
         model = Route
+        list_serializer_class = _RouteListSerializer
         fields = (
             "id",
             "name",
             "owner",
+            "provider",
+            "destination",
+            "enabled",
+            "notes",
+            "is_draft",
+            "return_of",
             "data_providers",
             "destinations",
             "configuration",
             "additional",
             # No "filters" here on purpose — see RouteDetailSerializer.
         )
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        user = getattr(self.context.get("request"), "user", None)
+        if user is None or not instance.is_graph_row:
+            return data
+        # An integration the user cannot see is an id and nothing more, as in the walk: a route
+        # is visible by its owner, but its ends may belong to another organization. A route not
+        # yet migrated keeps listing its ends as before.
+        ends = [data[key] for key in ("provider", "destination") if data.get(key)]
+        ends += data["data_providers"] + data["destinations"]
+        ids = {uuid.UUID(str(end["id"])) for end in ends}
+        visible = self.context.setdefault("visible_integrations", set())
+        missing = ids - visible - self.context.setdefault("checked_integrations", set())
+        if missing:
+            visible |= provider_views.visible_integration_ids(user, missing)
+            self.context["checked_integrations"] |= missing
+        for key in ("provider", "destination"):
+            if data.get(key) and uuid.UUID(str(data[key]["id"])) not in visible:
+                data[key] = {"id": data[key]["id"]}
+        for key in ("data_providers", "destinations"):
+            data[key] = [end for end in data[key] if uuid.UUID(str(end["id"])) in visible]
+        data["name"] = provider_views.display_route_name(instance, visible)
+        return data
+
+    def get_data_providers(self, obj):
+        # a graph row already holds its provider (the views select_related it): no query per route
+        if obj.is_graph_row:
+            instance = [obj.provider] if obj.provider_id else []
+        else:
+            instance = obj.effective_providers()
+        return IntegrationSummarySerializer(instance=instance, many=True).data
+
+    def get_destinations(self, obj):
+        if obj.is_graph_row:
+            instance = [obj.destination] if obj.destination_id else []
+        else:
+            instance = obj.effective_destinations()
+        return IntegrationSummarySerializer(instance=instance, many=True).data
+
+    def get_return_of(self, obj):
+        # The views annotate it; a freshly saved instance (create, update) does not carry it.
+        if hasattr(obj, "return_of_id"):
+            original_id = obj.return_of_id
+        else:
+            original_id = provider_views.return_of(obj) if obj.provider_id and obj.destination_id else None
+        return str(original_id) if original_id else None
 
 
 class RouteDetailSerializer(RouteRetrieveFullSerializer):
@@ -1806,7 +2049,7 @@ class RouteDetailSerializer(RouteRetrieveFullSerializer):
         # keys are also the scope of the rule: a provider absent from the map is untouched
         # by it.
         filters = {}
-        destination_ids = {destination.id for destination in obj.destinations.all()}
+        destination_ids = {destination.id for destination in obj.effective_destinations()}
         for source_filter in obj.source_filters.all():
             # Keyed by destination, so only one filter per arrow fits. Other types describe
             # their selection in `selector`, which this block does not carry, and emitting

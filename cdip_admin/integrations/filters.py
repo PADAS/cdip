@@ -1,3 +1,4 @@
+import uuid
 from django.db.models import Subquery
 from django.utils.translation import gettext_lazy as _
 import django_filters
@@ -23,6 +24,7 @@ from integrations.models import (
 )
 from core.widgets import CustomBooleanWidget, HasErrorBooleanWidget, OrphanedBooleanWidget, LenientModelChoiceFilter
 from django.db.models import Q
+from integrations.legacy_routes import live_legacy
 from django.contrib.postgres.aggregates import ArrayAgg
 
 
@@ -479,7 +481,13 @@ class IntegrationFilter(django_filters_rest.FilterSet):
 
     def filter_is_used_as_provider(self, queryset, name, value):
         # Get integrations set as provider in any route
-        return queryset.filter(routing_rules_by_provider__isnull=(not value))
+        used = live_legacy("routing_rules_by_provider") | Q(routes_out__destination__isnull=False)
+        return queryset.filter(used if value else ~used).distinct()
+
+
+# The M2M rows of a migrated arrow stay for rollback, so they only count on a route that has
+# not been touched: no end of its own and no legacy_route_id.
+UNTOUCHED_LEGACY = {"provider__isnull": True, "destination__isnull": True, "legacy_route_id__isnull": True}
 
 
 class ConnectionFilter(django_filters_rest.FilterSet):
@@ -501,33 +509,26 @@ class ConnectionFilter(django_filters_rest.FilterSet):
 
     def filter_by_destination_type(self, queryset, name, value):
         destinations = value if isinstance(value, list) else [value]
-        # Annotate the destination types
-        qs_with_destination_types = queryset.annotate(
-            destination_types=ArrayAgg(
-                "routing_rules_by_provider__destinations__type__value",
-                filter=Q(routing_rules_by_provider__destinations__isnull=False)
-            )
-        )
-        # Filter integrations having at least one destination with a type matching at least one of the provided values
-        return qs_with_destination_types.filter(destination_types__overlap=destinations)
+        # Integrations having at least one destination with a type matching at least one of the provided values
+        return queryset.filter(
+            live_legacy("routing_rules_by_provider", destinations__type__value__in=destinations)
+            | Q(routes_out__destination__type__value__in=destinations)
+        ).distinct()
 
     def filter_by_destination_url(self, queryset, name, value):
         destination_urls = value if isinstance(value, list) else [value]
-        # Annotate the destination urls
-        qs_with_destination_urls = queryset.annotate(
-            destination_urls=ArrayAgg(
-                "routing_rules_by_provider__destinations__base_url",
-                filter=Q(routing_rules_by_provider__destinations__isnull=False)
-            )
-        )
-        # Filter integrations having at least one destination with an url matching at least one of the provided values
-        return qs_with_destination_urls.filter(destination_urls__overlap=destination_urls)
+        # Integrations having at least one destination with an url matching at least one of the provided values
+        return queryset.filter(
+            live_legacy("routing_rules_by_provider", destinations__base_url__in=destination_urls)
+            | Q(routes_out__destination__base_url__in=destination_urls)
+        ).distinct()
 
     def filter_by_destination_id(self, queryset, name, value):
         # Filter integrations having a destination with id matching the provided value
         return queryset.filter(
-            routing_rules_by_provider__destinations__id=str(value)
-        )
+            live_legacy("routing_rules_by_provider", destinations__id=str(value))
+            | Q(routes_out__destination_id=str(value))
+        ).distinct()
 
     def filter_by_source_id(self, queryset, name, value):
         # Filter integrations having at source with id matching the provided value
@@ -598,11 +599,19 @@ class SourceFilter(django_filters_rest.FilterSet):
         qs_with_destination_types = queryset.annotate(
             destination_types=ArrayAgg(
                 "integration__routing_rules_by_provider__destinations__type__value",
-                filter=Q(integration__routing_rules_by_provider__destinations__isnull=False)
-            )
+                filter=live_legacy("integration__routing_rules_by_provider", destinations__isnull=False),
+                distinct=True,
+            ),
+            arrow_destination_types=ArrayAgg(
+                "integration__routes_out__destination__type__value",
+                filter=Q(integration__routes_out__destination__isnull=False),
+                distinct=True,
+            ),
         )
-        # Filter integrations having at least one destination with a type matching at least one of the provided values
-        return qs_with_destination_types.filter(destination_types__overlap=destinations)
+        # Filter integrations having at least one destination with a match, through a legacy route or an arrow
+        return qs_with_destination_types.filter(
+            Q(destination_types__overlap=destinations) | Q(arrow_destination_types__overlap=destinations)
+        )
 
     def filter_by_destination_url(self, queryset, name, value):
         destination_urls = value if isinstance(value, list) else [value]
@@ -610,30 +619,26 @@ class SourceFilter(django_filters_rest.FilterSet):
         qs_with_destination_urls = queryset.annotate(
             destination_urls=ArrayAgg(
                 "integration__routing_rules_by_provider__destinations__base_url",
-                filter=Q(integration__routing_rules_by_provider__destinations__isnull=False)
-            )
+                filter=live_legacy("integration__routing_rules_by_provider", destinations__isnull=False),
+                distinct=True,
+            ),
+            arrow_destination_urls=ArrayAgg(
+                "integration__routes_out__destination__base_url",
+                filter=Q(integration__routes_out__destination__isnull=False),
+                distinct=True,
+            ),
         )
-        # Filter integrations having at least one destination with an url matching at least one of the provided values
-        return qs_with_destination_urls.filter(destination_urls__overlap=destination_urls)
+        # Filter integrations having at least one destination with a match, through a legacy route or an arrow
+        return qs_with_destination_urls.filter(
+            Q(destination_urls__overlap=destination_urls) | Q(arrow_destination_urls__overlap=destination_urls)
+        )
 
 
 class RouteFilter(django_filters_rest.FilterSet):
-    provider = django_filters_rest.CharFilter(
-        field_name="data_providers__id",
-        lookup_expr="iexact",
-    )
-    provider__in = CharInFilter(
-        field_name="data_providers__id",
-        lookup_expr="in",
-    )
-    destination = django_filters_rest.CharFilter(
-        field_name="destinations__id",
-        lookup_expr="iexact",
-    )
-    destination__in = CharInFilter(
-        field_name="destinations__id",
-        lookup_expr="in",
-    )
+    provider = django_filters_rest.CharFilter(method="filter_by_provider")
+    provider__in = CharInFilter(method="filter_by_provider", lookup_expr="in")
+    destination = django_filters_rest.CharFilter(method="filter_by_destination")
+    destination__in = CharInFilter(method="filter_by_destination", lookup_expr="in")
     destination_url = django_filters_rest.CharFilter(
         method='filter_by_destination_url'
     )
@@ -648,17 +653,39 @@ class RouteFilter(django_filters_rest.FilterSet):
             'id': ['exact', 'iexact', 'in'],
         }
 
+    # Arrows and drafts carry the integration in a FK; legacy routes only in the M2M.
+    @staticmethod
+    def _as_list(value):
+        return value if isinstance(value, list) else [value]
+
+    @classmethod
+    def _uuids(cls, value):
+        ids = []
+        for item in cls._as_list(value):
+            try:
+                ids.append(uuid.UUID(str(item)))
+            except ValueError:
+                continue
+        return ids
+
+    def filter_by_provider(self, queryset, name, value):
+        ids = self._uuids(value)
+        return queryset.filter(
+            Q(provider__id__in=ids) | Q(**UNTOUCHED_LEGACY, data_providers__id__in=ids)
+        ).distinct()
+
+    def filter_by_destination(self, queryset, name, value):
+        ids = self._uuids(value)
+        return queryset.filter(
+            Q(destination__id__in=ids) | Q(**UNTOUCHED_LEGACY, destinations__id__in=ids)
+        ).distinct()
+
     def filter_by_destination_url(self, queryset, name, value):
-        destination_urls = value if isinstance(value, list) else [value]
-        # Annotate the destination urls
-        qs_with_destination_urls = queryset.annotate(
-            destination_urls=ArrayAgg(
-                "destinations__base_url",
-                filter=Q(destinations__isnull=False)
-            )
-        )
-        # Filter integrations having at least one destination with an url matching at least one of the provided values
-        return qs_with_destination_urls.filter(destination_urls__overlap=destination_urls)
+        urls = self._as_list(value)
+        return queryset.filter(
+            Q(destination__base_url__in=urls)
+            | Q(**UNTOUCHED_LEGACY, destinations__base_url__in=urls)
+        ).distinct()
 
 
 class GundiTraceFilter(django_filters_rest.FilterSet):

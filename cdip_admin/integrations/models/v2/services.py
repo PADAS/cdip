@@ -1,6 +1,7 @@
 from enum import Enum
 
 from django.db.models import Subquery, Q, Exists, OuterRef, ExpressionWrapper, BooleanField
+from integrations.legacy_routes import live_legacy
 from datetime import timezone, timedelta, datetime
 from activity_log.models import ActivityLog
 from organizations.models import Organization
@@ -78,7 +79,9 @@ def annotate_default_route_state(queryset):
 
 
 def _providers_only(queryset):
-    return queryset.filter(routing_rules_by_provider__isnull=False).distinct()
+    return queryset.filter(
+        live_legacy("routing_rules_by_provider") | Q(routes_out__destination__isnull=False)
+    ).distinct()
 
 
 def filter_by_default_route_state(queryset, state):
@@ -178,7 +181,9 @@ def get_user_routes_qs(user):
     # Return a list with the routes that the currently authenticated user is allowed to see.
     user_organizations = get_user_organizations_qs(user=user)
     Route = apps.get_model('integrations', 'Route')
-    return Route.objects.filter(owner__in=Subquery(user_organizations.values('id')))
+    return Route.objects.filter(
+        owner__in=Subquery(user_organizations.values('id')), superseded=False
+    )
 
 
 def calculate_integration_status(integration_id):
@@ -263,13 +268,14 @@ def calculate_integration_status(integration_id):
 
 def filter_connections_by_status(queryset, status):
     provider_disabled_q = Q(status__status=IntegrationStatus.Status.DISABLED.value)
-    destinations_disabled_q = Q(
-        routing_rules_by_provider__destinations__status__status=IntegrationStatus.Status.DISABLED.value)
+    destinations_disabled_q = live_legacy(
+        "routing_rules_by_provider", destinations__status__status=IntegrationStatus.Status.DISABLED.value
+    ) | Q(routes_out__destination__status__status=IntegrationStatus.Status.DISABLED.value)
     provider_healthy_q = Q(status__status=IntegrationStatus.Status.HEALTHY.value)
     provider_unhealthy_q = Q(status__status=IntegrationStatus.Status.UNHEALTHY.value)
-    destinations_unhealthy_q = Q(
-        routing_rules_by_provider__destinations__status__status=IntegrationStatus.Status.UNHEALTHY.value
-    )
+    destinations_unhealthy_q = live_legacy(
+        "routing_rules_by_provider", destinations__status__status=IntegrationStatus.Status.UNHEALTHY.value
+    ) | Q(routes_out__destination__status__status=IntegrationStatus.Status.UNHEALTHY.value)
     connection_unhealthy_q = Q(
         provider_unhealthy_q | (destinations_unhealthy_q & ~provider_disabled_q)
     )
