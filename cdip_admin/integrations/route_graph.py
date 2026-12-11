@@ -414,8 +414,9 @@ def legacy_deliveries(provider_id):
 
 def arrow_deliveries(provider_id):
     deliveries = {}
+    # arrows made through the API after the migration have no legacy route to compare with
     for route in Route.objects.filter(
-        provider_id=provider_id, enabled=True
+        provider_id=provider_id, enabled=True, legacy_route_id__isnull=False
     ).select_related("configuration"):
         data = route.configuration.data if route.configuration_id else {}
         deliveries[str(route.destination_id)] = (

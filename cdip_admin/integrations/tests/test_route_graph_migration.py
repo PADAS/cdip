@@ -408,6 +408,20 @@ def test_validation_reports_an_arrow_that_no_longer_matches(
     assert result.differing == [(str(provider.pk), str(destination.pk))]
 
 
+def test_validation_ignores_an_arrow_made_after_the_migration(
+    make_provider, make_destination, make_route
+):
+    provider, destination, later = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    migrate()
+    Route.objects.create(name="later", owner=provider.owner, provider=provider, destination=later, enabled=True)
+
+    result = route_graph.validate()
+
+    assert result.ok
+    assert result.extra == []
+
+
 def test_validation_reports_a_pair_that_stopped_delivering(
     make_provider, make_destination, make_route
 ):
