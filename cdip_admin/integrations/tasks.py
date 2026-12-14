@@ -198,7 +198,7 @@ def build_and_save_permissions_json(config, usernames, gundi_version, mode="upda
         Source = apps.get_model("integrations", "Source")
         sources = Source.objects.filter(
             live_legacy("integration__routing_rules_by_provider", destinations__id=config.integration.id)
-            | Q(integration__routes_out__destination_id=config.integration.id)
+            | Q(integration__routes_out__destination_id=config.integration.id, integration__routes_out__enabled=True)
         ).order_by("external_id").distinct("external_id")
 
         for username in usernames:

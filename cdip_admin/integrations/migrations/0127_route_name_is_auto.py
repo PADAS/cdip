@@ -24,4 +24,16 @@ class Migration(migrations.Migration):
             field=models.BooleanField(default=False),
         ),
         migrations.RunPython(flag_generated_names, migrations.RunPython.noop),
+        # Django drops the DEFAULT after AddField. The previous release inserts routes without
+        # these columns (a new integration's default route) while pods roll and after an image
+        # rollback, so the database keeps the defaults itself.
+        migrations.RunSQL(
+            sql="""
+                ALTER TABLE integrations_route ALTER COLUMN enabled SET DEFAULT true;
+                ALTER TABLE integrations_route ALTER COLUMN superseded SET DEFAULT false;
+                ALTER TABLE integrations_route ALTER COLUMN notes SET DEFAULT '';
+                ALTER TABLE integrations_route ALTER COLUMN name_is_auto SET DEFAULT false;
+            """,
+            reverse_sql=migrations.RunSQL.noop,
+        ),
     ]

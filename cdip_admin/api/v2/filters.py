@@ -2,7 +2,7 @@ import operator
 from functools import reduce
 
 from django.db.models import Q
-from rest_framework import filters
+from rest_framework import exceptions as drf_exceptions, filters
 
 from integrations.models.v2.services import get_user_integrations_qs
 
@@ -29,6 +29,19 @@ class RouteSearchFilter(CustomizableSearchFilter):
     _LOOKUPS = {"^": "istartswith", "=": "iexact"}
 
     _ARROW_PATHS = {"data_providers": "provider", "destinations": "destination"}
+
+    def get_search_fields(self, view, request):
+        fields = super().get_search_fields(view, request)
+        if not request.query_params.get("search_fields"):
+            return fields
+        # a path the view does not search could walk through a relation the guard cannot see
+        allowed = {f.lstrip("^=@$") for f in view.search_fields}
+        for name in {f.lstrip("^=@$") for f in fields}:
+            if name not in allowed:
+                raise drf_exceptions.ValidationError(
+                    {"search_fields": f"'{name}' cannot be searched. Use: {', '.join(sorted(allowed))}."}
+                )
+        return fields
 
     def _guard(self, field_name, visible):
         if field_name == "name":

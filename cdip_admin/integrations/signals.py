@@ -97,6 +97,16 @@ def _sync_pull_tasks(integration):
             task.save()
 
 
+def _sync_pull_tasks_on_change(provider, route):
+    """Pull tasks follow the provider's first and last routing rule. A switch that leaves it
+    other rules changes nothing about its pulls, and resuming there would undo a pause an
+    admin chose."""
+    others = provider.routing_rules.exclude(pk=route.pk).exists()
+    if others:
+        return
+    _sync_pull_tasks(provider)
+
+
 def pause_idle_pull_tasks(integration_ids):
     """Pause the pull tasks of providers that no longer have routing rules and return the
     tasks paused. Never resumes one."""
@@ -127,7 +137,8 @@ def remember_graph_state(sender, instance, raw=False, **kwargs):
 
 
 def _refresh_movebank_permissions(destination_id):
-    if destination_id and Integration.objects.get(pk=destination_id).is_mb_site:
+    destination = Integration.objects.filter(pk=destination_id).first() if destination_id else None
+    if destination and destination.is_mb_site:
         transaction.on_commit(lambda: recreate_and_send_movebank_permissions_csv_file.delay())
 
 
@@ -142,10 +153,15 @@ def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, **kwargs):
     if instance.provider_id:
         # two arrow switches on one provider must not each miss the other's uncommitted change
         with transaction.atomic():
-            _sync_pull_tasks(Integration.objects.select_for_update().get(pk=instance.provider_id))
+            provider = Integration.objects.select_for_update().get(pk=instance.provider_id)
+            _sync_pull_tasks_on_change(provider, instance)
+    if before and before[0] and before[0] != instance.provider_id:
+        pause_idle_pull_tasks([before[0]])
     # an arrow has no RouteDestination row, so the Movebank hook on that model never fires
-    if instance.enabled and (before is None or before[1] != instance.destination_id or not before[2]):
+    if before is None or before[1] != instance.destination_id or before[2] != instance.enabled:
         _refresh_movebank_permissions(instance.destination_id)
+        if before and before[1] != instance.destination_id:
+            _refresh_movebank_permissions(before[1])
 
 
 @receiver(post_delete, sender=Route)

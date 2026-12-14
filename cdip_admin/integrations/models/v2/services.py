@@ -180,13 +180,14 @@ def get_user_sources_qs(user):
     return Source.objects.filter(integration__in=Subquery(integrations.values("id")))
 
 
-def get_user_routes_qs(user):
+def get_user_routes_qs(user, include_superseded=False):
     # Return a list with the routes that the currently authenticated user is allowed to see.
+    # A superseded legacy route is hidden from lists but still readable by id: the routing
+    # service of the previous release fetches the provider's default route by id.
     user_organizations = get_user_organizations_qs(user=user)
     Route = apps.get_model('integrations', 'Route')
-    return Route.objects.filter(
-        owner__in=Subquery(user_organizations.values('id')), superseded=False
-    )
+    routes = Route.objects.filter(owner__in=Subquery(user_organizations.values('id')))
+    return routes if include_superseded else routes.filter(superseded=False)
 
 
 def calculate_integration_status(integration_id):

@@ -220,3 +220,50 @@ def test_a_disabled_arrow_to_an_unhealthy_destination_does_not_make_the_connecti
     assert not filter_connections_by_status(providers, ConnectionStatus.UNHEALTHY.value).exists()
     assert filter_connections_by_status(providers, ConnectionStatus.HEALTHY.value).exists()
 
+
+
+def test_route_columns_added_by_the_graph_keep_a_database_default():
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'integrations_route' "
+            "AND column_name IN ('enabled', 'superseded', 'notes', 'name_is_auto') AND column_default IS NULL"
+        )
+        assert cursor.fetchall() == []
+
+
+def test_a_switch_that_leaves_other_rules_does_not_resume_a_paused_task(
+    provider_lotek_panthera, pull_task, destination, organization, integration_type_er
+):
+    other = Integration.objects.create(
+        type=integration_type_er, owner=organization, name="Other", base_url="https://other2.test.org"
+    )
+    first = _arrow(provider_lotek_panthera, destination)
+    _arrow(provider_lotek_panthera, other)
+    pull_task.enabled = False
+    pull_task.save()
+
+    first.enabled = False
+    first.save()
+    first.enabled = True
+    first.save()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled
+
+
+def test_repointing_an_arrow_pauses_the_pulls_of_the_provider_it_left(
+    provider_lotek_panthera, pull_task, destination, organization, integration_type_lotek
+):
+    arrow = _arrow(provider_lotek_panthera, destination)
+    assert PeriodicTask.objects.get(pk=pull_task.pk).enabled
+    new_provider = Integration.objects.create(
+        type=integration_type_lotek, owner=organization, name="New provider", base_url="https://np.test.org"
+    )
+
+    arrow.provider = new_provider
+    arrow.save()
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled

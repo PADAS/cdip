@@ -3,7 +3,7 @@ import uuid
 import django_filters
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import IntegrityError, transaction
-from django.db.models import Case, Count, F, Prefetch, Q, Subquery, When
+from django.db.models import Case, CharField, Count, F, Prefetch, Q, Subquery, Value, When
 from rest_framework.permissions import IsAuthenticated
 
 from activity_log.models import ActivityLog
@@ -513,7 +513,9 @@ class RoutesView(viewsets.ModelViewSet):
 
     def get_queryset(self):
         # Returns a list with the routes that the user is allowed to see
-        queryset = provider_views.with_return_of(get_user_routes_qs(user=self.request.user))
+        queryset = provider_views.with_return_of(
+            get_user_routes_qs(user=self.request.user, include_superseded=self.action == "retrieve")
+        )
         if self.action == "retrieve":
             # Only the detail view serializes filters, and only these three columns are
             # read while grouping them.
@@ -541,9 +543,11 @@ class RoutesView(viewsets.ModelViewSet):
         if "integration_id" in request.query_params:
             return self._list_around_integration(request)
         include_returns = self._include_returns(request)
-        if (
-            request.query_params.get("view") != "provider"
-            and RouteFilter.base_filters.keys() & request.query_params.keys()
+        # `view=flat` keeps the one-page-of-routes answer for clients that never learned the
+        # provider views; `view=provider` forces the grouped answer even with filters.
+        filtered = any(request.query_params.get(key) for key in RouteFilter.base_filters)
+        if request.query_params.get("view") == "flat" or (
+            request.query_params.get("view") != "provider" and filtered
         ):
             queryset = self.filter_queryset(self.get_queryset())
             if not include_returns:
@@ -553,7 +557,7 @@ class RoutesView(viewsets.ModelViewSet):
             return self.get_paginated_response(serializer.data)
         return self._list_by_provider(request, include_returns)
 
-    PROVIDER_VIEW_ORDERINGS = {"name", "owner__name", "type__name"}
+    PROVIDER_VIEW_ORDERINGS = {"id", "name", "owner__name", "type__name"}
 
     @staticmethod
     def _csv(request, name):
@@ -565,11 +569,14 @@ class RoutesView(viewsets.ModelViewSet):
         # destination belongs to that destination's view, not to this list.
         shown = Q(provider__isnull=False) | Q(destination__isnull=True)
         matching = self.filter_queryset(self.get_queryset()).filter(shown)
+        # Attributes of an integration the user cannot see never decide what is listed or
+        # where: they are matched and sorted only on the integrations the user can see.
+        visible = get_user_integrations_qs(user=request.user).values("pk")
         destination_types = self._csv(request, "destination_type__in")
         if destination_types:
             matching = matching.filter(
-                Q(destination__type__value__in=destination_types)
-                | Q(**UNTOUCHED_LEGACY, destinations__type__value__in=destination_types)
+                Q(destination__in=visible, destination__type__value__in=destination_types)
+                | Q(**UNTOUCHED_LEGACY, destinations__in=visible, destinations__type__value__in=destination_types)
             )
         if destination_types or {"destination_url", "destination_url__in"} & request.query_params.keys():
             matching = matching.filter(return_of_id__isnull=True)
@@ -599,15 +606,15 @@ class RoutesView(viewsets.ModelViewSet):
                 owner_id = uuid.UUID(owner)
             except ValueError:
                 raise drf_exceptions.ValidationError({"owner": "A valid organization id is required."})
-            providers = providers.filter(owner_id=owner_id)
+            providers = providers.filter(pk__in=visible, owner_id=owner_id)
             unattached = unattached.filter(owner_id=owner_id)
         # Health and technology describe the provider; a route not yet migrated has none.
         provider_types = self._csv(request, "provider_type__in")
         if provider_types:
-            providers = providers.filter(type__value__in=provider_types)
+            providers = providers.filter(pk__in=visible, type__value__in=provider_types)
         statuses = self._csv(request, "status")
         if statuses:
-            providers = providers.filter(status__status__in=statuses)
+            providers = providers.filter(pk__in=visible, status__status__in=statuses)
         if provider_types or statuses:
             unattached = unattached.none()
         ordering = request.query_params.get("ordering", "name")
@@ -615,7 +622,14 @@ class RoutesView(viewsets.ModelViewSet):
             raise drf_exceptions.ValidationError(
                 {"ordering": f"Use one of: {', '.join(sorted(self.PROVIDER_VIEW_ORDERINGS))}, with an optional leading '-'."}
             )
-        providers = providers.order_by(ordering, "id")
+        field = ordering.lstrip("-")
+        if field != "id":
+            # a provider the user cannot see sorts first, by id, whatever its name is
+            providers = providers.annotate(
+                sort_key=Case(When(pk__in=visible, then=F(field)), default=Value(""), output_field=CharField())
+            )
+            field = "sort_key"
+        providers = providers.order_by(f"-{field}" if ordering.startswith("-") else field, "id")
         groups = list(providers.values_list("pk", flat=True)) + list(unattached.values_list("pk", flat=True))
         paginator = ProviderViewsPagination()
         page = paginator.paginate_queryset(groups, request, view=self)
@@ -711,7 +725,7 @@ class RoutesView(viewsets.ModelViewSet):
             raise drf_exceptions.ValidationError({"enabled": "true or false is required."})
         provider_id = self._group_provider_id()
         changed, skipped = provider_views.set_group_enabled(provider_id, enabled, request.user)
-        return Response({"changed": changed, "skipped": skipped})
+        return Response({"changed": len(changed), "skipped": skipped, "route_ids": [str(pk) for pk in changed]})
 
     @action(detail=True, methods=["patch"], url_path="group/settings", url_name="group-settings")
     def edit_group_settings(self, request, pk=None):

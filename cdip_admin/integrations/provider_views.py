@@ -231,16 +231,19 @@ def apply_shared_settings(provider_id, settings, user):
 
 def set_group_enabled(provider_id, enabled, user):
     """The group switch: write `enabled` on every route downstream of the provider that the
-    user can change. Nothing is stored for the group. Returns (changed, skipped): the routes
-    written and the routes left alone because the user cannot change them."""
-    routes = group_routes(provider_id)
+    user can change. Nothing is stored for the group. Returns (changed, skipped): the ids of the
+    routes written and the number left alone because the user cannot change them.
+
+    Saves run in provider order, the order each save locks its provider's row in, so two
+    overlapping switches cannot wait on each other."""
+    routes = sorted(group_routes(provider_id), key=lambda r: (str(r.provider_id), str(r.pk)))
     allowed = _writable(user, routes)
-    changed = 0
+    changed = []
     with transaction.atomic():
         for route in routes:
             if route.pk not in allowed or route.enabled == enabled:
                 continue
             route.enabled = enabled
             route.save(update_fields=["enabled"])
-            changed += 1
+            changed.append(route.pk)
     return changed, len(routes) - len(allowed)

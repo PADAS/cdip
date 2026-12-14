@@ -1,5 +1,5 @@
 import uuid
-from django.db.models import Subquery
+from django.db.models import Exists, OuterRef, Subquery
 from django.utils.translation import gettext_lazy as _
 import django_filters
 from django_filters import rest_framework as django_filters_rest
@@ -481,7 +481,10 @@ class IntegrationFilter(django_filters_rest.FilterSet):
 
     def filter_is_used_as_provider(self, queryset, name, value):
         # Get integrations set as provider in any route
-        used = live_legacy("routing_rules_by_provider") | Q(routes_out__destination__isnull=False)
+        # Exists, not a Q: negated, a Q on a multi-valued relation stops describing one row
+        used = live_legacy("routing_rules_by_provider") | Exists(
+            Route.objects.filter(provider_id=OuterRef("pk"), destination__isnull=False)
+        )
         return queryset.filter(used if value else ~used).distinct()
 
 
@@ -682,9 +685,11 @@ class RouteFilter(django_filters_rest.FilterSet):
 
     def filter_by_destination_url(self, queryset, name, value):
         urls = self._as_list(value)
+        # a destination the user cannot see never matches by its url
+        visible = get_user_integrations_qs(self.request.user).values("pk")
         return queryset.filter(
-            Q(destination__base_url__in=urls)
-            | Q(**UNTOUCHED_LEGACY, destinations__base_url__in=urls)
+            Q(destination__in=visible, destination__base_url__in=urls)
+            | Q(**UNTOUCHED_LEGACY, destinations__in=visible, destinations__base_url__in=urls)
         ).distinct()
 
 

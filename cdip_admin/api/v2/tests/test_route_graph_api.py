@@ -859,6 +859,11 @@ def providers_in(response):
     return [r["provider"]["id"] for r in rows(response)]
 
 
+def counts(response):
+    body = response.json()
+    return {"changed": body["changed"], "skipped": body["skipped"]}
+
+
 def listing(api_client, user, **params):
     api_client.force_authenticate(user)
     return api_client.get(routes_url(), params)
@@ -1317,13 +1322,13 @@ def test_the_group_switch_writes_enabled_on_everything_downstream_and_turning_it
     off = api_client.patch(group_url(to_p.id, "enabled"), {"enabled": False}, format="json")
     assert off.status_code == status.HTTP_200_OK, off.content
     # D to M and the rest of M's routes go too, even those that are also in M's view
-    assert off.json() == {"changed": 3, "skipped": 0}
+    assert counts(off) == {"changed": 3, "skipped": 0}
     assert not Route.objects.filter(pk__in=group, enabled=True).exists()
     assert Route.objects.get(pk=unrelated.pk).enabled is True
     assert Route.objects.get(pk=sends_to_d.pk).enabled is True
 
     on = api_client.patch(group_url(to_p.id, "enabled"), {"enabled": True}, format="json")
-    assert on.json() == {"changed": 4, "skipped": 0}
+    assert counts(on) == {"changed": 4, "skipped": 0}
     assert not Route.objects.filter(pk__in=group, enabled=False).exists()
 
 
@@ -1336,7 +1341,7 @@ def test_the_group_switch_stops_at_a_cycle(
 
     response = api_client.patch(group_url(routes[0].id, "enabled"), {"enabled": False}, format="json")
 
-    assert response.json() == {"changed": 3, "skipped": 0}
+    assert counts(response) == {"changed": 3, "skipped": 0}
 
 
 def test_the_group_of_a_return_route_is_the_group_of_the_original_provider(
@@ -1350,7 +1355,7 @@ def test_the_group_of_a_return_route_is_the_group_of_the_original_provider(
 
     response = api_client.patch(group_url(back.id, "enabled"), {"enabled": False}, format="json")
 
-    assert response.json() == {"changed": 3, "skipped": 0}
+    assert counts(response) == {"changed": 3, "skipped": 0}
 
 
 def test_the_group_switch_skips_routes_of_organizations_the_user_does_not_administer(
@@ -1363,7 +1368,7 @@ def test_the_group_switch_skips_routes_of_organizations_the_user_does_not_admini
 
     response = api_client.patch(group_url(mine.id, "enabled"), {"enabled": False}, format="json")
 
-    assert response.json() == {"changed": 1, "skipped": 1}
+    assert counts(response) == {"changed": 1, "skipped": 1}
     assert Route.objects.get(pk=visible_but_not_theirs.pk).enabled is True
 
 
@@ -1574,3 +1579,75 @@ def test_search_by_destination_url_finds_an_arrow_and_respects_visibility(
         assert [r["id"] for r in found] == [str(visible_arrow.id)]
 
     assert rows(listing(api_client, org_admin_user, search=hidden.base_url, search_fields="destinations__base_url")) == []
+
+
+def test_a_superseded_legacy_route_is_hidden_from_the_list_but_readable_by_id(
+    api_client, org_admin_user, organization, make_node
+):
+    provider, destination = make_node(organization), make_node(organization)
+    legacy = Route.objects.create(owner=organization, name="legacy")
+    RouteProvider.objects.create(route=legacy, integration=provider)
+    RouteDestination.objects.create(route=legacy, integration=destination)
+    Route.objects.filter(pk=legacy.pk).update(superseded=True)
+    api_client.force_authenticate(org_admin_user)
+
+    assert legacy.pk not in {r["id"] for r in rows(api_client.get(routes_url()))}
+    assert api_client.get(routes_url(legacy.pk)).status_code == status.HTTP_200_OK
+    assert api_client.patch(routes_url(legacy.pk), {"notes": "n"}, format="json").status_code == status.HTTP_404_NOT_FOUND
+    assert api_client.delete(routes_url(legacy.pk)).status_code == status.HTTP_404_NOT_FOUND
+
+
+def test_search_fields_outside_the_views_list_are_rejected(
+    api_client, org_admin_user
+):
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.get(routes_url(), {"search": "x", "search_fields": "provider__owner__users__email"})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content
+
+
+def test_provider_view_filters_and_order_ignore_the_attributes_of_a_hidden_provider(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    visible_provider = make_node(organization, "M-visible")
+    hidden_provider = make_node(other_organization, "A-hidden")
+    destination = make_node(organization)
+    visible_arrow = make_arrow(visible_provider, destination)
+    hidden_arrow = make_arrow(hidden_provider, destination, owner=organization)
+    IntegrationStatus.objects.update_or_create(integration=hidden_provider, defaults={"status": "unhealthy"})
+    IntegrationStatus.objects.update_or_create(integration=visible_provider, defaults={"status": "healthy"})
+
+    unhealthy = rows(listing(api_client, org_admin_user, status="unhealthy"))
+    before = [r["id"] for r in rows(listing(api_client, org_admin_user, ordering="name"))]
+    Integration.objects.filter(pk=hidden_provider.pk).update(name="Z-hidden")
+    after = [r["id"] for r in rows(listing(api_client, org_admin_user, ordering="name"))]
+
+    assert unhealthy == []
+    assert before == after and set(before) == {str(visible_arrow.id), str(hidden_arrow.id)}
+
+
+def test_destination_url_filter_does_not_match_a_hidden_destination(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, hidden = make_node(organization), make_node(other_organization)
+    make_arrow(mine, hidden)
+
+    assert rows(listing(api_client, org_admin_user, destination_url=hidden.base_url)) == []
+    assert rows(listing(api_client, org_admin_user, view="flat", destination_url=hidden.base_url)) == []
+
+
+def test_view_flat_returns_the_flat_list_and_ordering_by_id_is_accepted(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b = make_node(organization), make_node(organization)
+    arrow = make_arrow(a, b)
+
+    flat = listing(api_client, org_admin_user, view="flat")
+    by_id = listing(api_client, org_admin_user, ordering="id")
+    empty_filter = listing(api_client, org_admin_user, provider="")
+
+    assert [r["id"] for r in rows(flat)] == [str(arrow.id)]
+    assert by_id.status_code == status.HTTP_200_OK, by_id.content
+    assert empty_filter.status_code == status.HTTP_200_OK
+    assert "next" in empty_filter.json() and rows(empty_filter)[0]["id"] == str(arrow.id)
