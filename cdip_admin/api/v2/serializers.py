@@ -1731,6 +1731,14 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
             raise drf_exceptions.ValidationError(
                 "A route needs at least a provider or a destination."
             )
+        if instance is None and legacy_input:
+            missing = {
+                field: "This field is required."
+                for field in ("owner", "name", "data_providers", "destinations")
+                if attrs.get(field) in (None, "")
+            }
+            if missing:
+                raise drf_exceptions.ValidationError(missing)
         if instance is not None and instance.is_graph_row and legacy_input:
             raise drf_exceptions.ValidationError(
                 "This route has one provider and one destination: use provider and destination."

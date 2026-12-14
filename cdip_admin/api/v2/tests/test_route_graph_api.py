@@ -1538,3 +1538,39 @@ def test_clearing_the_only_end_of_an_api_draft_is_rejected(
     response = api_client.patch(routes_url(created.json()["id"]), {"provider": None}, format="json")
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content
+
+
+@pytest.mark.parametrize("missing", ["owner", "name", "data_providers", "destinations"])
+def test_legacy_create_still_requires_its_fields(
+    api_client, superuser, organization, make_node, missing
+):
+    a, b = make_node(organization), make_node(organization)
+    body = {
+        "name": "legacy",
+        "owner": str(organization.id),
+        "data_providers": [str(a.id)],
+        "destinations": [str(b.id)],
+    }
+    del body[missing]
+    api_client.force_authenticate(superuser)
+
+    response = api_client.post(routes_url(), data=body, format="json")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST, response.content
+    assert missing in response.json()
+    assert not Route.objects.exists()
+
+
+def test_search_by_destination_url_finds_an_arrow_and_respects_visibility(
+    api_client, org_admin_user, organization, other_organization, make_node, make_arrow
+):
+    mine, shared = make_node(organization), make_node(organization)
+    hidden = make_node(other_organization)
+    visible_arrow = make_arrow(mine, shared)
+    make_arrow(make_node(organization), hidden)
+
+    for params in ({"search": shared.base_url}, {"search": shared.base_url, "search_fields": "destinations__base_url"}):
+        found = rows(listing(api_client, org_admin_user, **params))
+        assert [r["id"] for r in found] == [str(visible_arrow.id)]
+
+    assert rows(listing(api_client, org_admin_user, search=hidden.base_url, search_fields="destinations__base_url")) == []

@@ -28,6 +28,8 @@ class RouteSearchFilter(CustomizableSearchFilter):
 
     _LOOKUPS = {"^": "istartswith", "=": "iexact"}
 
+    _ARROW_PATHS = {"data_providers": "provider", "destinations": "destination"}
+
     def _guard(self, field_name, visible):
         if field_name == "name":
             # a generated name carries both end names
@@ -56,5 +58,10 @@ class RouteSearchFilter(CustomizableSearchFilter):
                 lookup = self._LOOKUPS.get(field[:1], "icontains")
                 name = field.lstrip("^=@$")
                 matches.append(Q(**{f"{name}__{lookup}": term}) & self._guard(name, visible))
+                # a graph row reaches its ends through provider/destination, not the M2Ms
+                arrow = self._ARROW_PATHS.get(name.split("__")[0])
+                if arrow and "__" in name:
+                    arrow_name = f"{arrow}__{name.split('__', 1)[1]}"
+                    matches.append(Q(**{f"{arrow_name}__{lookup}": term}) & self._guard(arrow_name, visible))
             per_term.append(reduce(operator.or_, matches))
         return queryset.filter(reduce(operator.and_, per_term)).distinct()

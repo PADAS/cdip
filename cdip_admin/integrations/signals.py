@@ -140,7 +140,9 @@ def sync_pull_tasks_on_arrow_saved(sender, instance, raw=False, **kwargs):
         # a metadata edit must not resume a task an admin paused
         return
     if instance.provider_id:
-        _sync_pull_tasks(Integration.objects.get(pk=instance.provider_id))
+        # two arrow switches on one provider must not each miss the other's uncommitted change
+        with transaction.atomic():
+            _sync_pull_tasks(Integration.objects.select_for_update().get(pk=instance.provider_id))
     # an arrow has no RouteDestination row, so the Movebank hook on that model never fires
     if instance.enabled and (before is None or before[1] != instance.destination_id or not before[2]):
         _refresh_movebank_permissions(instance.destination_id)
@@ -151,7 +153,9 @@ def sync_pull_tasks_on_arrow_deleted(sender, instance, **kwargs):
     if not instance.provider_id or _route_sync_suspended:
         return
     # a delete never adds routing rules, so it can only pause
-    pause_idle_pull_tasks([instance.provider_id])
+    with transaction.atomic():
+        Integration.objects.select_for_update().filter(pk=instance.provider_id).first()
+        pause_idle_pull_tasks([instance.provider_id])
     if instance.enabled and Integration.objects.filter(pk=instance.destination_id).exists():
         _refresh_movebank_permissions(instance.destination_id)
 

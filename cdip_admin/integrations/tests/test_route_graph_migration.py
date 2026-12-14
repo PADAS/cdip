@@ -385,6 +385,43 @@ def test_rollback_restores_legacy_rows_and_removes_what_the_migration_created(
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
 
 
+def test_rollback_restores_a_split_route_whose_arrows_were_all_deleted(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    hyper = make_route([provider], [d1, d2], data=mappings(provider, d1, d2))
+    set_default(provider, hyper)
+    migrate()
+    Route.objects.filter(legacy_route_id__isnull=False).delete()
+    assert Route.objects.get(pk=hyper.pk).superseded
+
+    route_graph.rollback()
+
+    assert not Route.objects.get(pk=hyper.pk).superseded
+
+
+def test_rollback_keeps_a_configuration_an_api_arrow_still_uses(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1, d2], data=mappings(provider, d1, d2)))
+    migrate()
+    migrated = Route.objects.filter(provider=provider, legacy_route_id__isnull=False).first()
+    api_arrow = Route.objects.create(
+        owner=provider.owner,
+        name="api",
+        provider=provider,
+        destination=make_destination(),
+        configuration=migrated.configuration,
+    )
+
+    route_graph._rollback()
+
+    api_arrow.refresh_from_db()
+    assert api_arrow.configuration_id == migrated.configuration_id
+    assert RouteConfiguration.objects.filter(pk=migrated.configuration_id).exists()
+
+
 # --- validation ---------------------------------------------------------------
 
 

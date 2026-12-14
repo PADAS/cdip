@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from django.db import transaction
+from django.db.models import Q
 
 from integrations.models import (
     Integration,
@@ -347,7 +348,8 @@ def rollback():
 
 @transaction.atomic
 def _rollback():
-    if not Route.objects.filter(legacy_route_id__isnull=False).exists():
+    # a split route whose arrows were all deleted leaves only its superseded row behind
+    if not Route.objects.filter(Q(legacy_route_id__isnull=False) | Q(superseded=True)).exists():
         return
     Route.objects.filter(superseded=True).update(superseded=False)
     arrows = list(Route.objects.filter(legacy_route_id__isnull=False))
@@ -369,7 +371,15 @@ def _rollback():
         route.save()
     for route in created:
         route.delete()
-    RouteConfiguration.objects.filter(pk__in=made_by_migration).delete()
+    # an arrow made through the API after the migration may still use one of them
+    still_used = set(
+        Route.objects.filter(configuration_id__in=made_by_migration).values_list("configuration_id", flat=True)
+    ) | set(
+        Route.objects.filter(legacy_configuration_id__in=made_by_migration).values_list(
+            "legacy_configuration_id", flat=True
+        )
+    )
+    RouteConfiguration.objects.filter(pk__in=made_by_migration - still_used).delete()
     # `apply_plan` paused the pull tasks of providers left without routes; the restored routes
     # (saved with no provider, so no signal) give them routing rules again
     from integrations.signals import PAUSED_BY_ROUTE_MIGRATION, _sync_pull_tasks

@@ -165,3 +165,58 @@ def test_an_arrow_to_a_movebank_destination_refreshes_the_permissions(
             _arrow(provider_lotek_panthera, movebank)
 
     task.delay.assert_called_once()
+
+
+def test_switching_an_arrow_takes_the_provider_row_lock(provider_lotek_panthera, pull_task, destination):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    arrow = _arrow(provider_lotek_panthera, destination)
+
+    with CaptureQueriesContext(connection) as on_save:
+        arrow.enabled = False
+        arrow.save()
+    with CaptureQueriesContext(connection) as on_delete:
+        arrow.delete()
+
+    assert any("FOR UPDATE" in q["sql"] for q in on_save)
+    assert any("FOR UPDATE" in q["sql"] for q in on_delete)
+
+
+def _status(integration, value):
+    from integrations.models import IntegrationStatus
+
+    IntegrationStatus.objects.update_or_create(integration=integration, defaults={"status": value})
+
+
+def test_a_provider_made_of_arrows_alone_has_no_legacy_default_route_to_miss(
+    provider_lotek_panthera, pull_task, destination
+):
+    from integrations.models.v2.services import DefaultRouteState, get_default_route_state
+
+    Integration.objects.filter(pk=provider_lotek_panthera.pk).update(default_route=None)
+    provider_lotek_panthera.refresh_from_db()
+    assert provider_lotek_panthera.default_route is None
+    _arrow(provider_lotek_panthera, destination)
+
+    assert get_default_route_state(provider_lotek_panthera) == DefaultRouteState.VALID
+
+
+def test_a_disabled_arrow_to_an_unhealthy_destination_does_not_make_the_connection_unhealthy(
+    provider_lotek_panthera, pull_task, destination, organization, integration_type_er
+):
+    from integrations.models.v2.services import ConnectionStatus, filter_connections_by_status
+
+    broken = Integration.objects.create(
+        type=integration_type_er, owner=organization, name="Broken", base_url="https://broken.test.org"
+    )
+    _arrow(provider_lotek_panthera, destination)
+    _arrow(provider_lotek_panthera, broken, enabled=False)
+    _status(provider_lotek_panthera, "healthy")
+    _status(destination, "healthy")
+    _status(broken, "unhealthy")
+    providers = Integration.objects.filter(pk=provider_lotek_panthera.pk)
+
+    assert not filter_connections_by_status(providers, ConnectionStatus.UNHEALTHY.value).exists()
+    assert filter_connections_by_status(providers, ConnectionStatus.HEALTHY.value).exists()
+
