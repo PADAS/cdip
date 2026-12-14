@@ -569,7 +569,7 @@ def test_an_arrow_is_served_with_one_provider_one_destination_and_its_own_config
 ):
     a, b = make_node(organization), make_node(organization)
     configuration = RouteConfiguration.objects.create(
-        name="cfg", data={"field_mappings": {str(a.id): {"obv": {str(b.id): {"default": "x"}}}}}
+        name="cfg", data={"field_mappings": {str(a.id): {"obv": {str(b.id): {"destination_field": "event_type", "default": "x"}}}}}
     )
     arrow = make_arrow(a, b, configuration=configuration)
     api_client.force_authenticate(org_admin_user)
@@ -1651,3 +1651,57 @@ def test_view_flat_returns_the_flat_list_and_ordering_by_id_is_accepted(
     assert by_id.status_code == status.HTTP_200_OK, by_id.content
     assert empty_filter.status_code == status.HTTP_200_OK
     assert "next" in empty_filter.json() and rows(empty_filter)[0]["id"] == str(arrow.id)
+
+
+def test_an_arrow_cannot_be_created_for_a_pair_a_legacy_route_still_delivers(
+    api_client, org_admin_user, organization, make_node
+):
+    provider, destination = make_node(organization), make_node(organization)
+    legacy = Route.objects.create(owner=organization, name="legacy")
+    RouteProvider.objects.create(route=legacy, integration=provider)
+    RouteDestination.objects.create(route=legacy, integration=destination)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.post(
+        routes_url(), {"provider": str(provider.id), "destination": str(destination.id)}, format="json"
+    )
+
+    assert response.status_code == status.HTTP_409_CONFLICT, response.content
+
+
+def test_repointing_an_arrow_needs_its_field_mappings_to_follow(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    provider, d1, d2 = make_node(organization), make_node(organization), make_node(organization)
+    configuration = RouteConfiguration.objects.create(
+        data={"field_mappings": {str(provider.id): {"obv": {str(d1.id): {"destination_field": "event_type", "default": "x"}}}}}
+    )
+    arrow = make_arrow(provider, d1, configuration=configuration)
+    api_client.force_authenticate(org_admin_user)
+
+    refused = api_client.patch(routes_url(arrow.id), {"destination": str(d2.id)}, format="json")
+    moved = api_client.patch(
+        routes_url(arrow.id),
+        {
+            "destination": str(d2.id),
+            "configuration": {"data": {"field_mappings": {str(provider.id): {"obv": {str(d2.id): {"destination_field": "event_type", "default": "x"}}}}}},
+        },
+        format="json",
+    )
+
+    assert refused.status_code == status.HTTP_400_BAD_REQUEST, refused.content
+    assert moved.status_code == status.HTTP_200_OK, moved.content
+
+
+def test_the_group_switch_returns_the_ids_of_the_routes_it_changed(
+    api_client, org_admin_user, organization, make_node, make_arrow
+):
+    a, b, c = (make_node(organization) for _ in range(3))
+    off = make_arrow(a, b, enabled=False)
+    on = make_arrow(a, c)
+    api_client.force_authenticate(org_admin_user)
+
+    response = api_client.patch(group_url(on.id, "enabled"), {"enabled": False}, format="json")
+
+    assert response.json()["route_ids"] == [str(on.id)]
+    assert str(off.id) not in response.json()["route_ids"]

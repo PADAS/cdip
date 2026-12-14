@@ -349,13 +349,15 @@ def test_filters_follow_their_destination_when_a_route_is_split(
     assert route_graph.validate().ok
 
 
-def test_applying_twice_is_refused(make_provider, make_destination, make_route):
+def test_applying_twice_changes_nothing_the_second_time(make_provider, make_destination, make_route):
     provider, destination = make_provider(), make_destination()
     set_default(provider, make_route([provider], [destination]))
     migrate()
+    rows = set(Route.objects.values_list("pk", "enabled", "superseded"))
 
-    with pytest.raises(RuntimeError):
-        migrate()
+    migrate()
+
+    assert set(Route.objects.values_list("pk", "enabled", "superseded")) == rows
 
 
 # --- rollback -----------------------------------------------------------------
@@ -415,7 +417,7 @@ def test_rollback_keeps_a_configuration_an_api_arrow_still_uses(
         configuration=migrated.configuration,
     )
 
-    route_graph._rollback()
+    route_graph._rollback([])
 
     api_arrow.refresh_from_db()
     assert api_arrow.configuration_id == migrated.configuration_id
@@ -509,7 +511,7 @@ def test_legacy_routes_with_no_pair_do_not_collide_with_each_other(organization)
 
 
 def test_dry_run_writes_nothing_and_apply_then_validate_passes(
-    make_provider, make_destination, make_route
+    make_provider, make_destination, make_route, tmp_path
 ):
     provider, destination = make_provider(), make_destination()
     set_default(provider, make_route([provider], [destination]))
@@ -519,18 +521,18 @@ def test_dry_run_writes_nothing_and_apply_then_validate_passes(
     assert "Dry run" in out.getvalue()
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
 
-    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    call_command("migrate_routes_to_pairs", "--apply", "--snapshot", str(tmp_path / "s.json"), stdout=io.StringIO())
     out = io.StringIO()
     call_command("validate_route_migration", stdout=out)
     assert "differing: 0" in out.getvalue()
 
 
 def test_validate_command_fails_when_arrows_do_not_match(
-    make_provider, make_destination, make_route
+    make_provider, make_destination, make_route, tmp_path
 ):
     provider, destination = make_provider(), make_destination()
     set_default(provider, make_route([provider], [destination]))
-    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    call_command("migrate_routes_to_pairs", "--apply", "--snapshot", str(tmp_path / "s.json"), stdout=io.StringIO())
     Route.objects.filter(provider=provider).update(destination=None)
 
     with pytest.raises(CommandError):
@@ -538,13 +540,14 @@ def test_validate_command_fails_when_arrows_do_not_match(
 
 
 def test_rollback_command_restores_the_legacy_state(
-    make_provider, make_destination, make_route
+    make_provider, make_destination, make_route, tmp_path
 ):
     provider, destination = make_provider(), make_destination()
     set_default(provider, make_route([provider], [destination]))
-    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    snapshot = str(tmp_path / "s.json")
+    call_command("migrate_routes_to_pairs", "--apply", "--snapshot", snapshot, stdout=io.StringIO())
 
-    call_command("migrate_routes_to_pairs", "--rollback", stdout=io.StringIO())
+    call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, stdout=io.StringIO())
 
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
 
@@ -713,17 +716,18 @@ def test_an_arrow_made_through_the_api_survives_a_new_plan(
 
 
 def test_rollback_command_refuses_when_arrows_were_made_after_the_migration_unless_forced(
-    make_provider, make_destination, make_route
+    make_provider, make_destination, make_route, tmp_path
 ):
     provider, d1, d2 = make_provider(), make_destination(), make_destination()
     set_default(provider, make_route([provider], [d1]))
-    call_command("migrate_routes_to_pairs", "--apply", stdout=io.StringIO())
+    snapshot = str(tmp_path / "s.json")
+    call_command("migrate_routes_to_pairs", "--apply", "--snapshot", snapshot, stdout=io.StringIO())
     Route.objects.create(owner=provider.owner, name="new", provider=provider, destination=d2)
 
     with pytest.raises(CommandError, match="--force"):
-        call_command("migrate_routes_to_pairs", "--rollback", stdout=io.StringIO())
+        call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, stdout=io.StringIO())
 
-    call_command("migrate_routes_to_pairs", "--rollback", "--force", stdout=io.StringIO())
+    call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, "--force", stdout=io.StringIO())
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
 
 
@@ -819,3 +823,144 @@ def test_a_destination_filter_ignores_the_rollback_rows_of_a_migrated_arrow(
     ).qs
 
     assert migrated not in matched
+
+
+# --- snapshot, lock and later runs --------------------------------------------
+
+
+def _apply_with_snapshot(tmp_path, name="s.json"):
+    path = tmp_path / name
+    call_command("migrate_routes_to_pairs", "--apply", "--snapshot", str(path), stdout=io.StringIO())
+    return str(path)
+
+
+def test_rollback_without_a_snapshot_needs_force(make_provider, make_destination, make_route, tmp_path):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    _apply_with_snapshot(tmp_path)
+
+    with pytest.raises(CommandError, match="--snapshot"):
+        call_command("migrate_routes_to_pairs", "--rollback", stdout=io.StringIO())
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (lambda arrow, other: Route.objects.filter(pk=arrow.pk).update(enabled=False), "enabled"),
+        (lambda arrow, other: Route.objects.filter(pk=arrow.pk).update(destination=other), "destination"),
+        (lambda arrow, other: arrow.delete(), "was deleted"),
+    ],
+)
+def test_rollback_reports_what_changed_in_a_migrated_row_since_the_migration(
+    make_provider, make_destination, make_route, tmp_path, change, expected
+):
+    provider, destination, other = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    snapshot = _apply_with_snapshot(tmp_path)
+    arrow = Route.objects.get(provider=provider)
+    change(arrow, other)
+    out = io.StringIO()
+
+    with pytest.raises(CommandError, match="--force"):
+        call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, stdout=out)
+
+    assert expected in out.getvalue()
+
+
+def test_apply_aborts_without_writing_when_the_arrows_would_not_deliver_what_the_legacy_routes_did(
+    make_provider, make_destination, make_route, tmp_path, mocker
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    failed = route_graph.Validation(missing=[("p", "d")])
+    mocker.patch.object(route_graph, "validate", return_value=failed)
+
+    with pytest.raises(CommandError, match="Validation failed"):
+        call_command("migrate_routes_to_pairs", "--apply", "--snapshot", str(tmp_path / "s.json"), stdout=io.StringIO())
+
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+    assert not (tmp_path / "s.json").exists()
+
+
+def test_apply_takes_a_lock_on_the_route_tables(make_provider, make_destination, make_route):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+
+    with CaptureQueriesContext(connection) as queries:
+        route_graph.apply()
+
+    assert any(q["sql"].startswith("LOCK TABLE") for q in queries)
+
+
+def test_a_second_apply_only_converts_the_legacy_routes_made_since(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    first = _apply_with_snapshot(tmp_path, "one.json")
+    arrows_before = set(Route.objects.filter(provider=provider).values_list("pk", flat=True))
+    later = make_route([provider], [d2])
+
+    second = _apply_with_snapshot(tmp_path, "two.json")
+
+    assert arrows_before <= set(Route.objects.filter(provider=provider).values_list("pk", flat=True))
+    assert Route.objects.filter(provider=provider, destination=d2).exists()
+    assert not Route.objects.filter(pk=later.pk, legacy_route_id__isnull=True, provider__isnull=True).exclude(
+        superseded=True
+    ).exists() or Route.objects.filter(pk=later.pk).exists()
+    call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", first, "--snapshot", second, stdout=io.StringIO())
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+
+
+def test_a_pair_that_already_has_an_arrow_is_not_converted_again(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    _apply_with_snapshot(tmp_path, "one.json")
+    duplicate = make_route([provider], [destination])
+
+    snapshot = _apply_with_snapshot(tmp_path, "two.json")
+
+    assert Route.objects.filter(provider=provider, destination=destination).count() == 1
+    assert Route.objects.get(pk=duplicate.pk).superseded
+
+
+def test_rollback_with_a_snapshot_keeps_a_configuration_somebody_attached_afterwards(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1], data=mappings(provider, d1)))
+    snapshot = _apply_with_snapshot(tmp_path)
+    arrow = Route.objects.get(provider=provider)
+    chosen = RouteConfiguration.objects.create(name="chosen", data={"a": 1})
+    Route.objects.filter(pk=arrow.pk).update(configuration=chosen)
+    out = io.StringIO()
+
+    call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, "--force", stdout=out)
+
+    assert RouteConfiguration.objects.filter(pk=chosen.pk).exists()
+
+
+def test_rollback_with_a_snapshot_restores_the_age_of_a_reused_row_and_the_tasks_enabled_then(
+    pull_task, provider_lotek_panthera, make_destination, make_route, tmp_path
+):
+    from datetime import timedelta
+
+    old = make_route([provider_lotek_panthera], [make_destination()])
+    set_default(provider_lotek_panthera, old)
+    older = old.created_at - timedelta(days=30)
+    Route.objects.filter(pk=old.pk).update(created_at=older)
+    _set_task(pull_task, True)
+    snapshot = _apply_with_snapshot(tmp_path)
+    pull_task.enabled = False
+    pull_task.save()
+
+    call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, "--force", stdout=io.StringIO())
+
+    pull_task.refresh_from_db()
+    assert pull_task.enabled
+    assert Route.objects.get(pk=old.pk).created_at == older

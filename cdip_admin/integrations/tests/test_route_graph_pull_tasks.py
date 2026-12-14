@@ -267,3 +267,52 @@ def test_repointing_an_arrow_pauses_the_pulls_of_the_provider_it_left(
 
     pull_task.refresh_from_db()
     assert not pull_task.enabled
+
+
+# --- admin and API guards ------------------------------------------------------
+
+
+def _route_form(route, **overrides):
+    from integrations.admin import RouteAdminForm
+
+    data = {"name": route.name, "owner": route.owner_id, "enabled": route.enabled, **overrides}
+    return RouteAdminForm(data=data, instance=route)
+
+
+def test_the_admin_refuses_to_switch_off_an_untouched_legacy_route(organization):
+    legacy = Route.objects.create(owner=organization, name="legacy")
+
+    form = _route_form(legacy, enabled=False)
+
+    assert not form.is_valid()
+    assert "switched off" in str(form.errors)
+
+
+def test_the_admin_refuses_to_enable_a_draft_and_to_set_the_ends_of_a_route_with_several_pairs(
+    organization, provider_lotek_panthera, destination
+):
+    draft = Route.objects.create(
+        owner=organization, name="draft", provider=provider_lotek_panthera, enabled=False, legacy_route_id=provider_lotek_panthera.pk
+    )
+    assert not _route_form(draft, provider=provider_lotek_panthera.pk, enabled=True).is_valid()
+
+    many = Route.objects.create(owner=organization, name="many")
+    for integration in (provider_lotek_panthera, destination):
+        RouteProvider.objects.create(route=many, integration=integration)
+    many.destinations.add(destination)
+    form = _route_form(many, provider=provider_lotek_panthera.pk, destination=destination.pk, enabled=False)
+    assert not form.is_valid()
+    assert "several" in str(form.errors)
+
+
+def test_a_graph_row_shows_no_list_inlines_in_the_admin(organization, provider_lotek_panthera, destination, rf, admin_user):
+    from django.contrib.admin.sites import site
+    from integrations.admin import RouteAdmin
+
+    arrow = _arrow(provider_lotek_panthera, destination)
+    request = rf.get("/")
+    request.user = admin_user
+    model_admin = RouteAdmin(Route, site)
+
+    assert model_admin.get_inline_instances(request, arrow) == []
+    assert model_admin.get_inline_instances(request, Route(owner=organization, name="legacy")) != []

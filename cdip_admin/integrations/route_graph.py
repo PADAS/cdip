@@ -8,12 +8,14 @@ filters of its default route) with what the arrows deliver.
 """
 import copy
 import json
+from datetime import datetime
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from integrations.models import (
     Integration,
@@ -56,6 +58,8 @@ class Plan:
     pairs: List[PairPlan] = field(default_factory=list)
     drafts: List[DraftPlan] = field(default_factory=list)
     unmigrated: Dict[str, str] = field(default_factory=dict)  # route id -> reason
+    skipped_existing: int = 0  # pairs that already have an arrow; the arrow stays as it is
+    skipped_route_ids: List[str] = field(default_factory=list)  # their legacy routes
 
     def counts(self):
         return {
@@ -66,6 +70,7 @@ class Plan:
             "collisions": sum(1 for p in self.pairs if len(p.route_ids) > 1),
             "drafts": len(self.drafts),
             "unmigrated": len(self.unmigrated),
+            "skipped_existing": self.skipped_existing,
         }
 
 
@@ -109,10 +114,10 @@ def _load_legacy():
         for pk, route_id in Integration.objects.values_list("pk", "default_route_id")
     }
     # a row with ends is an arrow made through the API; one an earlier run converted carries
-    # legacy_route_id
+    # legacy_route_id; a superseded one is already represented by its arrows
     routes = list(
         Route.objects.filter(
-            legacy_route_id__isnull=True, provider__isnull=True, destination__isnull=True
+            legacy_route_id__isnull=True, provider__isnull=True, destination__isnull=True, superseded=False
         )
         .order_by("created_at", "pk")
         .values_list("pk", flat=True)
@@ -151,8 +156,19 @@ def build_plan() -> Plan:
                 if route_id not in pair_routes:
                     pair_routes.append(route_id)
 
+    existing = {
+        (str(p), str(d))
+        for p, d in Route.objects.filter(provider__isnull=False, destination__isnull=False).values_list(
+            "provider_id", "destination_id"
+        )
+    }
     used_rows = set()
     for (provider_id, destination_id), pair_routes in routes_by_pair.items():
+        if (provider_id, destination_id) in existing:
+            # a later run over legacy routes created since: the arrow already delivers this pair
+            plan.skipped_existing += 1
+            plan.skipped_route_ids.extend(pair_routes)
+            continue
         default_route_id = defaults.get(provider_id)
         if default_route_id is None:
             config_route_id, enabled, reason = pair_routes[0], False, "no_default_route"
@@ -225,7 +241,35 @@ def apply_plan(plan: Plan, allow_unmigrated: bool = False):
     from integrations.signals import route_sync_suspended
 
     with route_sync_suspended():
-        _apply_plan(plan, allow_unmigrated)
+        return _apply_plan(plan, allow_unmigrated)
+
+
+def apply(allow_unmigrated: bool = False):
+    """Plan and write under a lock, and commit only if the arrows deliver what the legacy
+    routes did. Returns the snapshot `rollback` checks against. It can run again later: it
+    only reads legacy routes that no earlier run has converted."""
+    from integrations.signals import route_sync_suspended
+
+    with route_sync_suspended():
+        return _apply(allow_unmigrated)
+
+
+@transaction.atomic
+def _apply(allow_unmigrated):
+    # reads stay open; a route edited while the plan is built would otherwise be missed
+    tables = ", ".join(
+        connection.ops.quote_name(model._meta.db_table) for model in (Route, RouteProvider, RouteDestination)
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE")
+    snapshot = _apply_plan(build_plan(), allow_unmigrated)
+    result = validate()
+    if not result.ok:
+        raise RuntimeError(
+            f"Validation failed, nothing written: {len(result.missing)} missing, "
+            f"{len(result.extra)} extra, {len(result.differing)} differing."
+        )
+    return snapshot
 
 
 @transaction.atomic
@@ -237,14 +281,19 @@ def _apply_plan(plan: Plan, allow_unmigrated: bool):
             + ", ".join(sorted(plan.unmigrated))
             + ". Fix them or pass --allow-unmigrated."
         )
-    if Route.objects.filter(legacy_route_id__isnull=False).exists():
-        raise RuntimeError("Arrows already exist; roll back before migrating again.")
+    touched = []
+    created_configurations = []
+    original_age = {}
     node_ids = {p.provider_id for p in plan.pairs} | {p.destination_id for p in plan.pairs}
     node_ids |= {d.provider_id for d in plan.drafts} | {d.destination_id for d in plan.drafts}
     integrations = {
         str(i.pk): i for i in Integration.objects.filter(pk__in=node_ids - {None})
     }
-    source_ids = {r for p in plan.pairs for r in p.route_ids} | {d.route_id for d in plan.drafts}
+    source_ids = (
+        {r for p in plan.pairs for r in p.route_ids}
+        | {d.route_id for d in plan.drafts}
+        | set(plan.skipped_route_ids)
+    )
     legacy_routes = {
         str(r.pk): r
         for r in Route.objects.filter(pk__in=source_ids).select_related("configuration")
@@ -260,6 +309,7 @@ def _apply_plan(plan: Plan, allow_unmigrated: bool):
             route.legacy_route_id = source_route.pk
             route.legacy_configuration = source_route.configuration
             route.save()
+            touched.append(route.pk)
             continue
         configuration = None
         if source_route.configuration_id:
@@ -267,6 +317,7 @@ def _apply_plan(plan: Plan, allow_unmigrated: bool):
                 name=source_route.configuration.name,
                 data=copy.deepcopy(source_route.configuration.data),
             )
+            created_configurations.append(configuration.pk)
         draft = Route.objects.create(
             owner=source_route.owner,
             name=f"{source_route.name} ({(provider or destination).name})"[:200],
@@ -279,6 +330,7 @@ def _apply_plan(plan: Plan, allow_unmigrated: bool):
             legacy_configuration=source_route.configuration,
         )
         _keep_age(draft, source_route.created_at)
+        touched.append(draft.pk)
     for pair in plan.pairs:
         provider = integrations[pair.provider_id]
         destination = integrations[pair.destination_id]
@@ -291,7 +343,9 @@ def _apply_plan(plan: Plan, allow_unmigrated: bool):
                     source_route.configuration.data, provider.pk, destination.pk
                 ),
             )
+            created_configurations.append(configuration.pk)
         if pair.reuse_route_id:
+            original_age[source_route.pk] = source_route.created_at
             route = source_route
             route.provider, route.destination = provider, destination
             route.enabled = pair.enabled
@@ -316,19 +370,62 @@ def _apply_plan(plan: Plan, allow_unmigrated: bool):
         # `return_of` orders reverse arrows by age; a reused row keeps its own, a new
         # one takes the age of the oldest legacy route that claimed the pair
         _keep_age(route, min(legacy_routes[r].created_at for r in pair.route_ids))
+        touched.append(route.pk)
     reused = {p.reuse_route_id for p in plan.pairs if p.reuse_route_id}
     reused |= {d.route_id for d in plan.drafts if d.reuse}
     Route.objects.filter(pk__in=source_ids - reused).update(superseded=True)
     # `update` sends no signal: a provider whose pairs all migrated disabled no longer delivers
     from integrations.signals import PAUSED_BY_ROUTE_MIGRATION, pause_idle_pull_tasks
 
-    paused = pause_idle_pull_tasks(
+    provider_ids = set(
         RouteProvider.objects.filter(route_id__in=source_ids).values_list("integration_id", flat=True)
     )
-    # rollback resumes only the tasks paused here, not the ones an admin had paused before
+    tasks_enabled_before = [
+        task.pk
+        for integration in Integration.objects.filter(pk__in=provider_ids)
+        for config in integration.periodic_pull_action_configurations
+        if (task := config.periodic_task) and task.enabled
+    ]
+    paused = pause_idle_pull_tasks(provider_ids)
+    # without a snapshot, rollback resumes only the tasks paused here
     for task in paused:
         task.description = f"{task.description} {PAUSED_BY_ROUTE_MIGRATION}".strip()
         task.save()
+    return {
+        "applied_at": timezone.now().isoformat(),
+        "routes": {str(r.pk): _route_state(r) for r in Route.objects.filter(pk__in=touched)},
+        "superseded": sorted(str(pk) for pk in source_ids - reused),
+        "configurations": sorted(str(pk) for pk in created_configurations),
+        "created_at": {str(pk): at.isoformat() for pk, at in original_age.items()},
+        "tasks_enabled_before": sorted(str(pk) for pk in tasks_enabled_before),
+    }
+
+
+def _route_state(route):
+    return {
+        "provider": str(route.provider_id) if route.provider_id else None,
+        "destination": str(route.destination_id) if route.destination_id else None,
+        "enabled": route.enabled,
+        "configuration": str(route.configuration_id) if route.configuration_id else None,
+    }
+
+
+def changes_since(snapshots):
+    """What happened to the migrated rows after the migration, one line each: a rollback
+    would revert or lose these."""
+    problems = []
+    for snapshot in snapshots:
+        current = {str(r.pk): r for r in Route.objects.filter(pk__in=snapshot["routes"])}
+        for pk, expected in snapshot["routes"].items():
+            route = current.get(pk)
+            if route is None:
+                problems.append(f"route {pk} was deleted")
+                continue
+            now = _route_state(route)
+            for key, value in expected.items():
+                if now[key] != value:
+                    problems.append(f"route {pk}: {key} was {value} and is now {now[key]}")
+    return problems
 
 
 def arrows_created_since_migration():
@@ -338,26 +435,32 @@ def arrows_created_since_migration():
     ).count()
 
 
-def rollback():
-    """Put every legacy row back and drop what the migration created."""
+def rollback(snapshots=None):
+    """Put every legacy row back and drop what the migration created. With the snapshots of
+    the runs, only the configurations they created are deleted, the age of reused rows is
+    restored and every pull task that was enabled then is enabled again."""
     from integrations.signals import route_sync_suspended
 
     with route_sync_suspended():
-        _rollback()
+        _rollback(snapshots or [])
 
 
 @transaction.atomic
-def _rollback():
+def _rollback(snapshots):
     # a split route whose arrows were all deleted leaves only its superseded row behind
     if not Route.objects.filter(Q(legacy_route_id__isnull=False) | Q(superseded=True)).exists():
         return
     Route.objects.filter(superseded=True).update(superseded=False)
     arrows = list(Route.objects.filter(legacy_route_id__isnull=False))
-    made_by_migration = {
-        r.configuration_id
-        for r in arrows
-        if r.configuration_id and r.configuration_id != r.legacy_configuration_id
-    }
+    if snapshots:
+        made_by_migration = {pk for snapshot in snapshots for pk in snapshot["configurations"]}
+    else:
+        made_by_migration = {
+            str(r.configuration_id)
+            for r in arrows
+            if r.configuration_id and r.configuration_id != r.legacy_configuration_id
+        }
+    original_age = {pk: at for snapshot in snapshots for pk, at in snapshot["created_at"].items()}
     # restore the legacy rows before deleting arrows: each delete re-syncs the provider's
     # pull tasks, which must already see the restored routing rules
     created = [r for r in arrows if r.legacy_route_id != r.pk]
@@ -369,21 +472,38 @@ def _rollback():
         route.enabled = True
         route.legacy_route_id = route.legacy_configuration = None
         route.save()
+        if str(route.pk) in original_age:
+            _keep_age(route, datetime.fromisoformat(original_age[str(route.pk)]))
     for route in created:
         route.delete()
     # an arrow made through the API after the migration may still use one of them
-    still_used = set(
-        Route.objects.filter(configuration_id__in=made_by_migration).values_list("configuration_id", flat=True)
-    ) | set(
-        Route.objects.filter(legacy_configuration_id__in=made_by_migration).values_list(
+    still_used = {
+        str(pk)
+        for pk in Route.objects.filter(configuration_id__in=made_by_migration).values_list(
+            "configuration_id", flat=True
+        )
+    } | {
+        str(pk)
+        for pk in Route.objects.filter(legacy_configuration_id__in=made_by_migration).values_list(
             "legacy_configuration_id", flat=True
         )
-    )
+    }
     RouteConfiguration.objects.filter(pk__in=made_by_migration - still_used).delete()
-    # `apply_plan` paused the pull tasks of providers left without routes; the restored routes
-    # (saved with no provider, so no signal) give them routing rules again
+    _resume_pull_tasks(snapshots)
+
+
+def _resume_pull_tasks(snapshots):
+    """`apply` paused the pull tasks of providers left without routes, and a route switched
+    off afterwards can pause one too. The restored routes (saved with no provider, so no
+    signal) give those providers routing rules again."""
     from integrations.signals import PAUSED_BY_ROUTE_MIGRATION, _sync_pull_tasks
 
+    from django_celery_beat.models import PeriodicTask
+
+    was_enabled = {pk for snapshot in snapshots for pk in snapshot["tasks_enabled_before"]}
+    for task in PeriodicTask.objects.filter(pk__in=was_enabled, enabled=False):
+        task.enabled = True
+        task.save()
     for integration in Integration.objects.filter(
         pk__in=RouteProvider.objects.values("integration_id")
     ):
@@ -394,7 +514,7 @@ def _rollback():
                 task.description = task.description.replace(PAUSED_BY_ROUTE_MIGRATION, "").strip()
                 task.save()
                 resumed = True
-        if resumed:
+        if resumed and not was_enabled:
             _sync_pull_tasks(integration)
 
 

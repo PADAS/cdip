@@ -4,7 +4,8 @@ from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from collections import defaultdict
-from django.db.models import F, Prefetch
+from django.db.models import F, Prefetch, Q
+from integrations.filters import UNTOUCHED_LEGACY
 from django import forms as django_forms
 from django.forms import ModelForm
 from django.forms.models import BaseInlineFormSet
@@ -653,18 +654,76 @@ class RouteDestinationInline(admin.TabularInline):
     autocomplete_fields = ("integration",)
 
 
+class RouteStateFilter(admin.SimpleListFilter):
+    title = "graph state"
+    parameter_name = "state"
+
+    def lookups(self, request, model_admin):
+        return [
+            ("arrow", "Arrow (provider and destination)"),
+            ("draft", "Draft (one end missing)"),
+            ("superseded", "Superseded legacy route"),
+            ("legacy", "Legacy route not migrated"),
+        ]
+
+    def queryset(self, request, queryset):
+        ends = Q(provider__isnull=False) | Q(destination__isnull=False)
+        if self.value() == "arrow":
+            return queryset.filter(provider__isnull=False, destination__isnull=False)
+        if self.value() == "draft":
+            return queryset.filter(ends).exclude(provider__isnull=False, destination__isnull=False)
+        if self.value() == "superseded":
+            return queryset.filter(superseded=True)
+        if self.value() == "legacy":
+            return queryset.filter(**UNTOUCHED_LEGACY, superseded=False)
+        return queryset
+
+
+class RouteAdminForm(django_forms.ModelForm):
+    """The API refuses states routing ignores or that would strand a route; so does the admin."""
+
+    class Meta:
+        model = Route
+        fields = "__all__"
+
+    def clean(self):
+        data = super().clean()
+        provider, destination = data.get("provider"), data.get("destination")
+        enabled = data.get("enabled")
+        route = self.instance
+        if provider is None and destination is None and not route.legacy_route_id:
+            if enabled is False:
+                raise django_forms.ValidationError("A route that has not been migrated cannot be switched off.")
+            return data
+        if provider is not None and provider == destination:
+            raise django_forms.ValidationError("A route cannot connect an integration to itself.")
+        if enabled and not (provider and destination):
+            raise django_forms.ValidationError("A route needs a provider and a destination before it can be enabled.")
+        if route.pk and not route.is_graph_row and (provider or destination):
+            if route.data_providers.count() * route.destinations.count() > 1:
+                raise django_forms.ValidationError(
+                    "This route has several providers or destinations: migrate it instead of setting its ends."
+                )
+        return data
+
+
 @admin.register(Route)
 class RouteAdmin(admin.ModelAdmin):
+    form = RouteAdminForm
     list_display = (
         "id",
         "name",
         "owner",
         "providers_display",
         "destinations_display",
+        "enabled",
+        "state_display",
         "default_for_display",
     )
     list_filter = (
         "owner",
+        "enabled",
+        RouteStateFilter,
     )
     search_fields = (
         "id",
@@ -683,7 +742,24 @@ class RouteAdmin(admin.ModelAdmin):
         RouteDestinationInline,
     )
     list_select_related = ("owner",)
-    readonly_fields = ("default_route_for_panel",)
+    readonly_fields = ("default_route_for_panel", "superseded", "legacy_route_id", "legacy_configuration")
+
+    def get_inline_instances(self, request, obj=None):
+        # the lists of a graph row stay as the migration left them (the rollback baseline);
+        # its ends are the provider and destination fields
+        if obj is not None and obj.is_graph_row:
+            return []
+        return super().get_inline_instances(request, obj)
+
+    @admin.display(description="State")
+    def state_display(self, obj):
+        if obj.superseded:
+            return "superseded"
+        if obj.provider_id and obj.destination_id:
+            return "arrow"
+        if obj.provider_id or obj.destination_id or obj.legacy_route_id:
+            return "draft"
+        return "legacy"
 
     def get_queryset(self, request):
         # The three new columns walk M2M/reverse FK relations; prefetch so the

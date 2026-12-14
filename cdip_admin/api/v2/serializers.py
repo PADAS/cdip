@@ -16,6 +16,7 @@ from integrations.models import IntegrationConfiguration, IntegrationType, Integ
     GundiTrace, WebhookConfiguration, IntegrationWebhook, IntegrationStatus, ConnectionStatus, \
     AmbiguousDefaultRouteError
 from integrations import provider_views
+from integrations.filters import UNTOUCHED_LEGACY
 from integrations.utils import register_integration_type_in_kong
 from organizations.models import Organization
 from django.conf import settings
@@ -1785,7 +1786,11 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
             clash = Route.objects.filter(provider=provider, destination=destination)
             if instance is not None:
                 clash = clash.exclude(pk=instance.pk)
-            if clash.exists():
+            # a legacy route still delivering this pair would keep delivering when the arrow is off
+            legacy_clash = Route.objects.filter(
+                **UNTOUCHED_LEGACY, superseded=False, data_providers=provider, destinations=destination
+            )
+            if clash.exists() or legacy_clash.exists():
                 raise RoutePairConflict()
         if instance is None:
             anchor = provider or destination
@@ -1808,6 +1813,12 @@ class RouteCreateUpdateSerializer(serializers.ModelSerializer):
         attrs = super().validate(attrs)
         attrs = self._validate_graph_shape(attrs)
         field_mappings = self._extract_field_mappings(attrs)
+        if field_mappings is None and self.instance is not None and self.instance.configuration_id and (
+            "provider" in attrs or "destination" in attrs
+        ):
+            # moving an end leaves the stored mappings keyed to the old pair, which routing
+            # would not find: they must be replaced in the same request
+            field_mappings = (self.instance.configuration.data or {}).get("field_mappings")
         if not field_mappings:
             return attrs
         _validate_field_mappings_in_route_context(

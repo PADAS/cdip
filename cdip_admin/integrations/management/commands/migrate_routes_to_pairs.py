@@ -1,9 +1,13 @@
 """Turn hyperedge routes into one-arrow routes (provider -> destination).
 
-Dry by default: prints what would be created. --apply writes it in one
-transaction; --rollback restores the legacy rows. Run validate_route_migration
-after --apply.
+Dry by default: prints what would be created. --apply writes it in one transaction, under a
+lock, validates before committing and writes a snapshot; it can run again later over legacy
+routes created since. --rollback restores the legacy rows and checks the snapshots first.
 """
+import json
+import os
+from datetime import datetime
+
 from django.core.management.base import BaseCommand, CommandError
 
 from integrations import route_graph
@@ -16,7 +20,16 @@ class Command(BaseCommand):
         parser.add_argument("--apply", action="store_true", help="Write the arrows.")
         parser.add_argument("--rollback", action="store_true", help="Restore the legacy routes.")
         parser.add_argument(
-            "--force", action="store_true", help="Roll back even if arrows were created after the migration."
+            "--force",
+            action="store_true",
+            help="Roll back even if migrated rows changed or arrows were created after the migration.",
+        )
+        parser.add_argument(
+            "--snapshot",
+            action="append",
+            default=[],
+            help="--apply: file to write (default route_migration_<time>.json). "
+            "--rollback: snapshot of each run to roll back; repeat the option.",
         )
 
         parser.add_argument(
@@ -29,13 +42,26 @@ class Command(BaseCommand):
         if options["apply"] and options["rollback"]:
             raise CommandError("Use --apply or --rollback, not both.")
         if options["rollback"]:
-            created_since = route_graph.arrows_created_since_migration()
-            if created_since and not options["force"]:
+            snapshots = []
+            for path in options["snapshot"]:
+                with open(path) as handle:
+                    snapshots.append(json.load(handle))
+            if not snapshots and not options["force"]:
                 raise CommandError(
-                    f"{created_since} arrow(s) were created after the migration and have no legacy route "
-                    "to go back to; a rollback would leave them as they are. Pass --force to roll back anyway."
+                    "Pass the --snapshot file(s) written by --apply, or --force to roll back without checking."
                 )
-            route_graph.rollback()
+            problems = route_graph.changes_since(snapshots)
+            created_since = route_graph.arrows_created_since_migration()
+            if created_since:
+                problems.append(f"{created_since} arrow(s) were created after the migration and have no legacy route")
+            if problems and not options["force"]:
+                for problem in problems[:50]:
+                    self.stdout.write(problem)
+                raise CommandError(
+                    f"{len(problems)} change(s) since the migration would be reverted or lost by a rollback. "
+                    "Pass --force to roll back anyway."
+                )
+            route_graph.rollback(snapshots)
             self.stdout.write("Rolled back: legacy routes restored.")
             return
         plan = route_graph.build_plan()
@@ -52,8 +78,13 @@ class Command(BaseCommand):
         if not options["apply"]:
             self.stdout.write("Dry run. Nothing written; pass --apply.")
             return
+        path = options["snapshot"][0] if options["snapshot"] else f"route_migration_{datetime.now():%Y%m%d_%H%M%S}.json"
+        if os.path.exists(path):
+            raise CommandError(f"{path} already exists; pass another --snapshot file.")
         try:
-            route_graph.apply_plan(plan, allow_unmigrated=options["allow_unmigrated"])
+            snapshot = route_graph.apply(allow_unmigrated=options["allow_unmigrated"])
         except RuntimeError as exc:
             raise CommandError(str(exc))
-        self.stdout.write("Applied.")
+        with open(path, "w") as handle:
+            json.dump(snapshot, handle, indent=1)
+        self.stdout.write(f"Applied. Snapshot: {path} (keep it: --rollback reads it).")
