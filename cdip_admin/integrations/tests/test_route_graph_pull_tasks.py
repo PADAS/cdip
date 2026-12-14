@@ -316,3 +316,37 @@ def test_a_graph_row_shows_no_list_inlines_in_the_admin(organization, provider_l
 
     assert model_admin.get_inline_instances(request, arrow) == []
     assert model_admin.get_inline_instances(request, Route(owner=organization, name="legacy")) != []
+
+
+def test_the_default_route_decision_ignores_superseded_and_disabled_rows(
+    provider_lotek_panthera, destination, organization, integration_type_er
+):
+    from integrations.models.v2.default_route import decide_default_route
+
+    other = Integration.objects.create(
+        type=integration_type_er, owner=organization, name="Third", base_url="https://third.test.org"
+    )
+    old = Route.objects.create(owner=organization, name="old", superseded=True)
+    RouteProvider.objects.create(route=old, integration=provider_lotek_panthera)
+    off = _arrow(provider_lotek_panthera, destination, enabled=False)
+    on = _arrow(provider_lotek_panthera, other)
+
+    decision = decide_default_route(provider_lotek_panthera)
+
+    assert decision.route.pk == on.pk
+    assert off.pk != decision.route.pk and old.pk != decision.route.pk
+
+
+def test_several_arrows_never_make_the_default_route_ambiguous(
+    provider_lotek_panthera, destination, organization, integration_type_er
+):
+    from integrations.models.v2.default_route import decide_default_route
+
+    RouteProvider.objects.filter(integration=provider_lotek_panthera).delete()
+    other = Integration.objects.create(
+        type=integration_type_er, owner=organization, name="Fourth", base_url="https://fourth.test.org"
+    )
+    first = _arrow(provider_lotek_panthera, destination)
+    _arrow(provider_lotek_panthera, other)
+
+    assert decide_default_route(provider_lotek_panthera).route.pk == first.pk

@@ -19,6 +19,7 @@ from typing import NamedTuple, Optional
 
 from django.apps import apps
 from django.db import transaction
+from django.db.models import Q
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,8 @@ class DefaultRouteDecision(NamedTuple):
 
 
 def route_has_destinations(route) -> bool:
+    if route.destination_id:  # an arrow
+        return True
     RouteDestination = apps.get_model("integrations", "RouteDestination")
     return RouteDestination.objects.filter(route_id=route.pk).exists()
 
@@ -74,9 +77,15 @@ def decide_default_route(integration, *, leaving_route=None, joining_route=None,
     if leaving_route is not None:
         excluded.add(leaving_route.pk)
 
+    # The M2M rows of a migrated or superseded route stay for rollback and no longer deliver:
+    # only an untouched legacy route and the provider's enabled arrows can be its default.
+    delivering = Q(provider__isnull=True, destination__isnull=True, legacy_route_id__isnull=True, superseded=False,
+                   data_providers=integration.pk)
     routes = {
         route.pk: route
-        for route in Route.objects.filter(data_providers=integration.pk).exclude(pk__in=excluded)
+        for route in Route.objects.filter(
+            delivering | Q(provider=integration.pk, destination__isnull=False, enabled=True)
+        ).exclude(pk__in=excluded).distinct()
     }
     if joining_route is not None and joining_route.pk not in excluded:
         routes.setdefault(joining_route.pk, joining_route)
@@ -107,6 +116,11 @@ def decide_default_route(integration, *, leaving_route=None, joining_route=None,
 
     if len(candidates) == 1:
         chosen = candidates[0]
+        return DefaultRouteDecision(chosen, chosen.pk != current_id)
+    if all(c.provider_id for c in candidates):
+        # arrows have no "which one is the default" for a person to decide; the order routing
+        # breaks ties in (oldest first) already picks one
+        chosen = min(candidates, key=lambda c: (c.created_at, c.pk))
         return DefaultRouteDecision(chosen, chosen.pk != current_id)
     raise AmbiguousDefaultRouteError(integration, candidates)
 
