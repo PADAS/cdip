@@ -521,40 +521,39 @@ def _resume_pull_tasks(snapshots):
 # --- validation ---------------------------------------------------------------
 
 
-def _filters_signature(route, destination_id, provider_id):
-    rows = []
-    for f in SourceFilter.objects.filter(
-        routing_rule=route, destination_id=destination_id
-    ):
-        if str(provider_id) not in _filter_coverage(f):
-            continue
-        rows.append(
-            (
-                f.type,
-                f.mode,
-                f.enabled,
-                f.include_default_source,
-                json.dumps(f.selector, sort_keys=True),
-                tuple(
-                    sorted(
-                        str(s)
-                        for s in f.sources.filter(integration_id=provider_id).values_list(
-                            "pk", flat=True
-                        )
-                    )
-                ),
-            )
-        )
-    return tuple(sorted(rows))
+def _wire_filters(route, cache):
+    """What routing is told about this route's filters, by the same serializer that
+    builds the payload, so a coverage mistake cannot cancel out on both sides."""
+    if route.pk not in cache:
+        from api.v2.serializers import RouteDetailSerializer
+
+        cache[route.pk] = RouteDetailSerializer().get_filters(route)
+    return cache[route.pk]
+
+
+def _filters_signature(route, destination_id, provider_id, cache):
+    entry = _wire_filters(route, cache).get(str(destination_id))
+    if entry is None:
+        return None
+    by_provider = entry["by_provider"].get(str(provider_id))
+    if by_provider is None:  # the rule does not speak for this provider
+        return None
+    return (
+        entry["type"],
+        entry["mode"],
+        entry["enabled"],
+        tuple(sorted(by_provider)),
+    )
 
 
 def _canonical(data):
     return json.dumps(data or {}, sort_keys=True)
 
 
-def legacy_deliveries(provider_id):
+def legacy_deliveries(provider_id, cache=None):
     """What routing delivers for this provider today: the union of the destinations
     of all its routes, each with the default route's configuration and filters."""
+    cache = {} if cache is None else cache
     provider = Integration.objects.get(pk=provider_id)
     if provider.default_route_id is None:
         return {}
@@ -573,14 +572,15 @@ def legacy_deliveries(provider_id):
     return {
         str(d): (
             _canonical(trim_configuration(data, provider.pk, d)),
-            _filters_signature(default, d, provider.pk),
+            _filters_signature(default, d, provider.pk, cache),
         )
         for d in destination_ids
         if str(d) != str(provider.pk)
     }
 
 
-def arrow_deliveries(provider_id):
+def arrow_deliveries(provider_id, cache=None):
+    cache = {} if cache is None else cache
     deliveries = {}
     # arrows made through the API after the migration have no legacy route to compare with
     for route in Route.objects.filter(
@@ -589,7 +589,7 @@ def arrow_deliveries(provider_id):
         data = route.configuration.data if route.configuration_id else {}
         deliveries[str(route.destination_id)] = (
             _canonical(data),
-            _filters_signature(route, route.destination_id, provider_id),
+            _filters_signature(route, route.destination_id, provider_id, cache),
         )
     return deliveries
 
@@ -635,10 +635,11 @@ def validate() -> Validation:
         for provider_id, route_id in default_route_of.items()
         for destination_id in destinations_of[route_id]
     }
+    cache = {}
     for provider_id in sorted(provider_ids):
         result.providers += 1
-        before = legacy_deliveries(provider_id)
-        after = arrow_deliveries(provider_id)
+        before = legacy_deliveries(provider_id, cache)
+        after = arrow_deliveries(provider_id, cache)
         for destination_id in before.keys() | after.keys():
             key = (provider_id, destination_id)
             if destination_id not in after:

@@ -780,6 +780,41 @@ def test_a_list_filter_with_no_sources_and_no_scope_restricts_nobody(
     assert route_graph.validate().ok
 
 
+def _migrated_whitelist(make_provider, make_destination, make_route):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    route = make_route([provider], [d1, d2])
+    set_default(provider, route)
+    source = Source.objects.create(integration=provider, external_id="collar-1")
+    legacy = SourceFilter.objects.create(
+        type="list", mode="whitelist", routing_rule=route, destination=d1
+    )
+    legacy.sources.add(source)
+    legacy.covered_providers.add(provider)
+    migrate()
+    return provider, d1, source
+
+
+def test_validation_flags_an_arrow_that_lost_its_filter(
+    make_provider, make_destination, make_route
+):
+    provider, d1, _ = _migrated_whitelist(make_provider, make_destination, make_route)
+    assert route_graph.validate().ok
+
+    SourceFilter.objects.filter(routing_rule=arrow(provider, d1)).delete()
+
+    assert (str(provider.pk), str(d1.pk)) in route_graph.validate().differing
+
+
+def test_validation_flags_an_arrow_whose_filter_lists_other_sources(
+    make_provider, make_destination, make_route
+):
+    provider, d1, source = _migrated_whitelist(make_provider, make_destination, make_route)
+    copied = SourceFilter.objects.get(routing_rule=arrow(provider, d1))
+    copied.sources.remove(source)
+
+    assert (str(provider.pk), str(d1.pk)) in route_graph.validate().differing
+
+
 def test_rollback_without_a_migration_resumes_no_task(
     pull_task, provider_lotek_panthera, make_destination, make_route
 ):
