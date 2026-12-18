@@ -1060,3 +1060,19 @@ def test_rollback_with_a_snapshot_restores_the_age_of_a_reused_row_and_the_tasks
     pull_task.refresh_from_db()
     assert pull_task.enabled
     assert Route.objects.get(pk=old.pk).created_at == older
+
+
+def test_rollback_with_a_snapshot_keeps_paused_the_task_of_an_integration_disabled_since(
+    pull_task, provider_lotek_panthera, make_destination, make_route, tmp_path
+):
+    set_default(provider_lotek_panthera, make_route([provider_lotek_panthera], [make_destination()]))
+    _set_task(pull_task, True)
+    snapshot = _apply_with_snapshot(tmp_path)
+    provider_lotek_panthera.refresh_from_db()
+    provider_lotek_panthera.enabled = False
+    provider_lotek_panthera.save()
+
+    call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, stdout=io.StringIO())
+
+    pull_task.refresh_from_db()
+    assert not pull_task.enabled

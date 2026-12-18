@@ -512,12 +512,15 @@ def _resume_pull_tasks(snapshots):
     signal) give those providers routing rules again."""
     from integrations.signals import PAUSED_BY_ROUTE_MIGRATION, _sync_pull_tasks
 
-    from django_celery_beat.models import PeriodicTask
-
     was_enabled = {pk for snapshot in snapshots for pk in snapshot["tasks_enabled_before"]}
-    for task in PeriodicTask.objects.filter(pk__in=was_enabled, enabled=False):
-        task.enabled = True
-        task.save()
+    # the integration may have been disabled since; a sibling task an admin paused stays paused
+    for integration in Integration.objects.filter(configurations_by_integration__periodic_task_id__in=was_enabled).distinct():
+        runs = integration.enabled and integration.routing_rules.exists()
+        for config in integration.periodic_pull_action_configurations:
+            task = config.periodic_task
+            if task and str(task.pk) in was_enabled and task.enabled != runs:
+                task.enabled = runs
+                task.save()
     for integration in Integration.objects.filter(
         pk__in=RouteProvider.objects.values("integration_id")
     ):
