@@ -28,8 +28,9 @@ class Command(BaseCommand):
             "--snapshot",
             action="append",
             default=[],
-            help="--apply: file to write (default route_migration_<time>.json). "
-            "--rollback: snapshot of each run to roll back; repeat the option.",
+            help="--apply: file to create (default route_migration_<time>.json). "
+            "--rollback: the snapshot of every run not yet rolled back, one option each. A rollback "
+            "undoes all runs at once; without --force it refuses if a migrated row is in no given snapshot.",
         )
 
         parser.add_argument(
@@ -50,18 +51,12 @@ class Command(BaseCommand):
                 raise CommandError(
                     "Pass the --snapshot file(s) written by --apply, or --force to roll back without checking."
                 )
-            problems = route_graph.changes_since(snapshots)
-            created_since = route_graph.arrows_created_since_migration()
-            if created_since:
-                problems.append(f"{created_since} arrow(s) were created after the migration and have no legacy route")
-            if problems and not options["force"]:
-                for problem in problems[:50]:
+            try:
+                route_graph.rollback(snapshots, force=options["force"])
+            except route_graph.RollbackRefused as exc:
+                for problem in exc.problems[:50]:
                     self.stdout.write(problem)
-                raise CommandError(
-                    f"{len(problems)} change(s) since the migration would be reverted or lost by a rollback. "
-                    "Pass --force to roll back anyway."
-                )
-            route_graph.rollback(snapshots)
+                raise CommandError(f"{exc} Pass --force to roll back anyway.")
             self.stdout.write("Rolled back: legacy routes restored.")
             return
         plan = route_graph.build_plan()

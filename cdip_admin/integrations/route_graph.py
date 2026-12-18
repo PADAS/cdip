@@ -7,6 +7,7 @@ routing delivers today (union of the provider's destinations, configuration and
 filters of its default route) with what the arrows deliver.
 """
 import copy
+import hashlib
 import json
 from datetime import datetime
 from collections import defaultdict
@@ -262,14 +263,16 @@ def apply(allow_unmigrated: bool = False, write_snapshot=None):
         return _apply(allow_unmigrated, write_snapshot)
 
 
-@transaction.atomic
-def _apply(allow_unmigrated, write_snapshot):
-    # reads stay open; a route edited while the plan is built would otherwise be missed
-    tables = ", ".join(
-        connection.ops.quote_name(model._meta.db_table) for model in (Route, RouteProvider, RouteDestination)
-    )
+def _lock(*models):
+    # reads stay open; a row edited between the check and the write would otherwise be missed
+    tables = ", ".join(connection.ops.quote_name(model._meta.db_table) for model in models)
     with connection.cursor() as cursor:
         cursor.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE")
+
+
+@transaction.atomic
+def _apply(allow_unmigrated, write_snapshot):
+    _lock(Route, RouteProvider, RouteDestination)
     plan = build_plan()
     snapshot = _apply_plan(plan, allow_unmigrated)
     # pairs an earlier run migrated may have been edited since, legitimately
@@ -424,12 +427,31 @@ def _route_state(route):
         "destination": str(route.destination_id) if route.destination_id else None,
         "enabled": route.enabled,
         "configuration": str(route.configuration_id) if route.configuration_id else None,
+        # a nested PATCH edits the configuration row in place and filters change under the
+        # same route id; rollback deletes both
+        "configuration_hash": _digest(route.configuration.data if route.configuration_id else None),
+        "filters_hash": _digest(
+            [
+                [
+                    f.type, f.mode, f.order_number, f.name, f.description, f.selector,
+                    str(f.destination_id), f.include_default_source, f.enabled,
+                    sorted(str(pk) for pk in f.sources.values_list("pk", flat=True)),
+                    sorted(str(pk) for pk in f.covered_providers.values_list("pk", flat=True)),
+                ]
+                for f in SourceFilter.objects.filter(routing_rule=route).order_by("pk")
+            ]
+        ),
     }
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def changes_since(snapshots):
-    """What happened to the migrated rows after the migration, one line each: a rollback
-    would revert or lose these."""
+    """What a rollback would revert or lose, one line each: changes to the migrated rows
+    since the migration, rows of a run whose snapshot is not given (rollback undoes every
+    run at once) and arrows made through the API."""
     problems = []
     for snapshot in snapshots:
         current = {str(r.pk): r for r in Route.objects.filter(pk__in=snapshot["routes"])}
@@ -440,9 +462,30 @@ def changes_since(snapshots):
                 continue
             now = _route_state(route)
             for key, value in expected.items():
-                if now[key] != value:
+                if now[key] == value:
+                    continue
+                if key.endswith("_hash"):
+                    problems.append(f"route {pk}: {key[:-len('_hash')]} data changed")
+                else:
                     problems.append(f"route {pk}: {key} was {value} and is now {now[key]}")
+    covered = {pk for snapshot in snapshots for pk in snapshot["routes"]}
+    covered_superseded = {pk for snapshot in snapshots for pk in snapshot["superseded"]}
+    for pk in Route.objects.filter(legacy_route_id__isnull=False).values_list("pk", flat=True):
+        if str(pk) not in covered:
+            problems.append(f"route {pk} was migrated by a run whose snapshot is not given")
+    for pk in Route.objects.filter(superseded=True).values_list("pk", flat=True):
+        if str(pk) not in covered_superseded:
+            problems.append(f"route {pk} was superseded by a run whose snapshot is not given")
+    created_since = arrows_created_since_migration()
+    if created_since:
+        problems.append(f"{created_since} arrow(s) were created after the migration and have no legacy route")
     return problems
+
+
+class RollbackRefused(Exception):
+    def __init__(self, problems):
+        super().__init__(f"{len(problems)} change(s) since the migration would be reverted or lost by a rollback.")
+        self.problems = problems
 
 
 def arrows_created_since_migration():
@@ -452,18 +495,24 @@ def arrows_created_since_migration():
     ).count()
 
 
-def rollback(snapshots=None):
+def rollback(snapshots=None, force=False):
     """Put every legacy row back and drop what the migration created. With the snapshots of
     the runs, only the configurations they created are deleted, the age of reused rows is
-    restored and every pull task that was enabled then is enabled again."""
+    restored and every pull task that was enabled then is enabled again. Raises
+    RollbackRefused, unless forced, when `changes_since` reports anything."""
     from integrations.signals import route_sync_suspended
 
     with route_sync_suspended():
-        _rollback(snapshots or [])
+        _rollback(snapshots or [], force)
 
 
 @transaction.atomic
-def _rollback(snapshots):
+def _rollback(snapshots, force=False):
+    _lock(Route, RouteProvider, RouteDestination, RouteConfiguration, SourceFilter)
+    if not force:
+        problems = changes_since(snapshots)
+        if problems:
+            raise RollbackRefused(problems)
     # a split route whose arrows were all deleted leaves only its superseded row behind
     if not Route.objects.filter(Q(legacy_route_id__isnull=False) | Q(superseded=True)).exists():
         return

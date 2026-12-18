@@ -604,7 +604,7 @@ def test_after_the_migration_routing_reads_the_arrows_and_after_rollback_the_leg
     }
     assert {d.pk for d in provider.destinations} == {d1.pk, d2.pk}
 
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     assert [r.pk for r in provider.routing_rules] == [hyper.pk]
 

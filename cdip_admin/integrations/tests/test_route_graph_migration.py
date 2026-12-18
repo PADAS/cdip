@@ -377,7 +377,7 @@ def test_rollback_restores_legacy_rows_and_removes_what_the_migration_created(
 
     migrate()
     assert Route.objects.count() > len(routes_before)
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     assert set(Route.objects.values_list("pk", flat=True)) == routes_before
     assert set(RouteConfiguration.objects.values_list("pk", flat=True)) == configurations_before
@@ -397,7 +397,7 @@ def test_rollback_restores_a_split_route_whose_arrows_were_all_deleted(
     Route.objects.filter(legacy_route_id__isnull=False).delete()
     assert Route.objects.get(pk=hyper.pk).superseded
 
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     assert not Route.objects.get(pk=hyper.pk).superseded
 
@@ -417,7 +417,7 @@ def test_rollback_keeps_a_configuration_an_api_arrow_still_uses(
         configuration=migrated.configuration,
     )
 
-    route_graph._rollback([])
+    route_graph._rollback([], force=True)
 
     api_arrow.refresh_from_db()
     assert api_arrow.configuration_id == migrated.configuration_id
@@ -665,7 +665,7 @@ def test_rollback_keeps_the_pull_task_of_a_provider_that_still_has_routes(
     migrate()
     _set_task(pull_task, True)
 
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     pull_task.refresh_from_db()
     assert pull_task.enabled
@@ -692,7 +692,7 @@ def test_rollback_resumes_the_pull_task_that_the_migration_paused(
     pull_task.refresh_from_db()
     assert not pull_task.enabled
 
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     pull_task.refresh_from_db()
     assert pull_task.enabled
@@ -705,7 +705,7 @@ def test_an_arrow_made_through_the_api_survives_a_new_plan(
     set_default(provider, make_route([provider], [d1]))
     migrate()
     made = Route.objects.create(owner=provider.owner, name="by hand", provider=provider, destination=d2)
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     plan = route_graph.build_plan()
     route_graph.apply_plan(plan)
@@ -821,7 +821,7 @@ def test_rollback_without_a_migration_resumes_no_task(
     set_default(provider_lotek_panthera, make_route([provider_lotek_panthera], [make_destination()]))
     _set_task(pull_task, False)
 
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     pull_task.refresh_from_db()
     assert not pull_task.enabled
@@ -835,7 +835,7 @@ def test_rollback_does_not_resume_a_task_an_admin_paused_before_the_migration(
     _set_task(pull_task, False)
     migrate()
 
-    route_graph.rollback()
+    route_graph.rollback(force=True)
 
     pull_task.refresh_from_db()
     assert not pull_task.enabled
@@ -900,6 +900,72 @@ def test_rollback_reports_what_changed_in_a_migrated_row_since_the_migration(
         call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, stdout=out)
 
     assert expected in out.getvalue()
+
+
+def _edit_mapping_in_place(arrow, provider, destination):
+    RouteConfiguration.objects.filter(pk=arrow.configuration_id).update(
+        data=mappings(provider, destination, default="edited")
+    )
+
+
+def _add_filter(arrow, provider, destination):
+    SourceFilter.objects.create(type="list", mode="whitelist", routing_rule=arrow, destination=destination)
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [(_edit_mapping_in_place, "configuration data changed"), (_add_filter, "filters data changed")],
+)
+def test_rollback_reports_an_in_place_edit_of_a_migrated_arrow(
+    make_provider, make_destination, make_route, tmp_path, change, expected
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination], data=mappings(provider, destination)))
+    snapshot = _apply_with_snapshot(tmp_path)
+    change(arrow(provider, destination), provider, destination)
+    out = io.StringIO()
+
+    with pytest.raises(CommandError, match="--force"):
+        call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", snapshot, stdout=out)
+
+    assert expected in out.getvalue()
+
+
+def test_rollback_refuses_when_a_run_is_missing_from_the_given_snapshots(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    first = _apply_with_snapshot(tmp_path, "one.json")
+    later = make_route([provider], [d2])
+    _apply_with_snapshot(tmp_path, "two.json")
+    out = io.StringIO()
+
+    with pytest.raises(CommandError, match="--force"):
+        call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", first, stdout=out)
+
+    assert f"route {later.pk} was migrated by a run whose snapshot is not given" in out.getvalue()
+    assert arrow(provider, d1).legacy_route_id is not None
+
+
+def test_rollback_checks_its_snapshots_under_the_lock(make_provider, make_destination, make_route, tmp_path):
+    import json
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    snapshot = _apply_with_snapshot(tmp_path)
+    Route.objects.filter(pk=arrow(provider, destination).pk).update(enabled=False)
+    with open(snapshot) as handle:
+        snapshots = [json.load(handle)]
+
+    with CaptureQueriesContext(connection) as queries, pytest.raises(route_graph.RollbackRefused):
+        route_graph.rollback(snapshots)
+
+    statements = [q["sql"] for q in queries if not q["sql"].startswith("SAVEPOINT")]
+    assert statements[0].startswith("LOCK TABLE")
 
 
 def test_apply_aborts_without_writing_when_the_arrows_would_not_deliver_what_the_legacy_routes_did(
