@@ -932,6 +932,45 @@ def test_a_second_apply_validates_only_its_own_pairs_so_earlier_arrows_may_have_
     assert arrow(provider, d2).legacy_route_id is not None
 
 
+def test_a_snapshot_that_cannot_be_written_leaves_nothing_migrated(
+    make_provider, make_destination, make_route, tmp_path, mocker
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    mocker.patch("integrations.management.commands.migrate_routes_to_pairs.json.dump", side_effect=OSError("disk full"))
+
+    with pytest.raises(OSError, match="disk full"):
+        _apply_with_snapshot(tmp_path)
+
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+    assert not (tmp_path / "s.json").exists()
+
+
+def test_apply_refuses_an_existing_snapshot_file_before_writing_anything(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    (tmp_path / "s.json").write_text("keep")
+
+    with pytest.raises(CommandError, match="already exists"):
+        _apply_with_snapshot(tmp_path)
+
+    assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+    assert (tmp_path / "s.json").read_text() == "keep"
+
+
+def test_apply_prints_the_absolute_snapshot_path(make_provider, make_destination, make_route, tmp_path, monkeypatch):
+    provider, destination = make_provider(), make_destination()
+    set_default(provider, make_route([provider], [destination]))
+    monkeypatch.chdir(tmp_path)
+    out = io.StringIO()
+
+    call_command("migrate_routes_to_pairs", "--apply", "--snapshot", "s.json", stdout=out)
+
+    assert f"Snapshot: {tmp_path / 's.json'} " in out.getvalue()
+
+
 def test_apply_takes_a_lock_on_the_route_tables(make_provider, make_destination, make_route):
     from django.db import connection
     from django.test.utils import CaptureQueriesContext

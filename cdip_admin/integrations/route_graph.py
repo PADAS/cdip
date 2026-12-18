@@ -251,18 +251,19 @@ def apply_plan(plan: Plan, allow_unmigrated: bool = False):
         return _apply_plan(plan, allow_unmigrated)
 
 
-def apply(allow_unmigrated: bool = False):
+def apply(allow_unmigrated: bool = False, write_snapshot=None):
     """Plan and write under a lock, and commit only if the arrows deliver what the legacy
-    routes did. Returns the snapshot `rollback` checks against. It can run again later: it
-    only reads legacy routes that no earlier run has converted."""
+    routes did. Returns the snapshot `rollback` checks against; `write_snapshot` is called
+    with it before the commit, so a failed write leaves nothing migrated. It can run again
+    later: it only reads legacy routes that no earlier run has converted."""
     from integrations.signals import route_sync_suspended
 
     with route_sync_suspended():
-        return _apply(allow_unmigrated)
+        return _apply(allow_unmigrated, write_snapshot)
 
 
 @transaction.atomic
-def _apply(allow_unmigrated):
+def _apply(allow_unmigrated, write_snapshot):
     # reads stay open; a route edited while the plan is built would otherwise be missed
     tables = ", ".join(
         connection.ops.quote_name(model._meta.db_table) for model in (Route, RouteProvider, RouteDestination)
@@ -283,6 +284,8 @@ def _apply(allow_unmigrated):
             f"Validation failed, nothing written: {len(result.missing)} missing, "
             f"{len(result.extra)} extra, {len(result.differing)} differing:\n" + "\n".join(failing)
         )
+    if write_snapshot:
+        write_snapshot(snapshot)
     return snapshot
 
 

@@ -83,13 +83,27 @@ class Command(BaseCommand):
         if not options["apply"]:
             self.stdout.write("Dry run. Nothing written; pass --apply.")
             return
-        path = options["snapshot"][0] if options["snapshot"] else f"route_migration_{datetime.now():%Y%m%d_%H%M%S}.json"
-        if os.path.exists(path):
-            raise CommandError(f"{path} already exists; pass another --snapshot file.")
+        path = os.path.abspath(
+            options["snapshot"][0] if options["snapshot"] else f"route_migration_{datetime.now():%Y%m%d_%H%M%S}.json"
+        )
         try:
-            snapshot = route_graph.apply(allow_unmigrated=options["allow_unmigrated"])
-        except RuntimeError as exc:
-            raise CommandError(str(exc))
-        with open(path, "w") as handle:
+            handle = open(path, "x")
+        except FileExistsError:
+            raise CommandError(f"{path} already exists; pass another --snapshot file.")
+        except OSError as exc:
+            raise CommandError(f"Cannot create the snapshot {path}: {exc}")
+
+        def write_snapshot(snapshot):
             json.dump(snapshot, handle, indent=1)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        try:
+            with handle:
+                route_graph.apply(allow_unmigrated=options["allow_unmigrated"], write_snapshot=write_snapshot)
+        except BaseException as exc:
+            os.remove(path)
+            if isinstance(exc, RuntimeError):
+                raise CommandError(str(exc))
+            raise
         self.stdout.write(f"Applied. Snapshot: {path} (keep it: --rollback reads it).")
