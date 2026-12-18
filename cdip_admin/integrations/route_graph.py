@@ -37,7 +37,7 @@ class PairPlan:
     route_ids: List[str]  # legacy routes that contain the pair, oldest first
     config_route_id: str  # the legacy route whose configuration and filters apply
     enabled: bool
-    reason: str  # default | non_default_only | no_default_route
+    reason: str  # default | untouched_legacy | non_default_only | no_default_route
     reuse_route_id: Optional[str] = None  # a 1x1 legacy row that becomes the arrow
     merged_route_ids: List[str] = field(default_factory=list)
 
@@ -162,6 +162,9 @@ def build_plan() -> Plan:
             "provider_id", "destination_id"
         )
     }
+    graph_providers = {
+        str(p) for p in Route.objects.filter(provider__isnull=False).values_list("provider_id", flat=True)
+    }
     used_rows = set()
     for (provider_id, destination_id), pair_routes in routes_by_pair.items():
         if (provider_id, destination_id) in existing:
@@ -170,10 +173,14 @@ def build_plan() -> Plan:
             plan.skipped_route_ids.extend(pair_routes)
             continue
         default_route_id = defaults.get(provider_id)
-        if default_route_id is None:
-            config_route_id, enabled, reason = pair_routes[0], False, "no_default_route"
-        elif default_route_id in pair_routes:
+        if default_route_id is not None and default_route_id in pair_routes:
             config_route_id, enabled, reason = default_route_id, True, "default"
+        elif provider_id in graph_providers:
+            # routing_rules delivers an untouched legacy route of such a provider as it is,
+            # whatever its default route; the oldest one wins a destination two routes reach
+            config_route_id, enabled, reason = pair_routes[0], True, "untouched_legacy"
+        elif default_route_id is None:
+            config_route_id, enabled, reason = pair_routes[0], False, "no_default_route"
         else:
             config_route_id, enabled, reason = pair_routes[0], False, "non_default_only"
         is_single_arrow = (
@@ -557,33 +564,49 @@ def _canonical(data):
     return json.dumps(data or {}, sort_keys=True)
 
 
+def _legacy_delivery(route, provider_id, destination_id, cache):
+    # a reused row already points at its arrow configuration; routing used the original
+    original = route.legacy_configuration if route.legacy_route_id else route.configuration
+    data = original.data if original else {}
+    return (
+        _canonical(trim_configuration(data, provider_id, destination_id)),
+        _filters_signature(route, destination_id, provider_id, cache),
+    )
+
+
 def legacy_deliveries(provider_id, cache=None):
     """What routing delivers for this provider today: the union of the destinations
-    of all its routes, each with the default route's configuration and filters."""
+    of all its routes, each with the default route's configuration and filters. A pair
+    migrated enabled from another legacy route (the provider already had graph rows, so
+    routing_rules delivered that route as it is) delivers with that route's."""
     cache = {} if cache is None else cache
     provider = Integration.objects.get(pk=provider_id)
-    if provider.default_route_id is None:
-        return {}
-    route_ids = RouteProvider.objects.filter(integration=provider).values("route_id")
-    destination_ids = (
-        RouteDestination.objects.filter(route_id__in=route_ids)
-        .values_list("integration_id", flat=True)
-        .distinct()
-    )
-    default = Route.objects.select_related(
-        "configuration", "legacy_configuration"
-    ).get(pk=provider.default_route_id)
-    # a reused row already points at its arrow configuration; routing used the original
-    original = default.legacy_configuration if default.legacy_route_id else default.configuration
-    data = original.data if original else {}
-    return {
-        str(d): (
-            _canonical(trim_configuration(data, provider.pk, d)),
-            _filters_signature(default, d, provider.pk, cache),
+    deliveries = {}
+    if provider.default_route_id is not None:
+        route_ids = RouteProvider.objects.filter(integration=provider).values("route_id")
+        destination_ids = (
+            RouteDestination.objects.filter(route_id__in=route_ids)
+            .values_list("integration_id", flat=True)
+            .distinct()
         )
-        for d in destination_ids
-        if str(d) != str(provider.pk)
-    }
+        default = Route.objects.select_related(
+            "configuration", "legacy_configuration"
+        ).get(pk=provider.default_route_id)
+        deliveries = {
+            str(d): _legacy_delivery(default, provider.pk, d, cache)
+            for d in destination_ids
+            if str(d) != str(provider.pk)
+        }
+    for arrow in Route.objects.filter(
+        provider=provider, destination__isnull=False, enabled=True, legacy_route_id__isnull=False
+    ).exclude(legacy_route_id=provider.default_route_id):
+        source = Route.objects.select_related("configuration", "legacy_configuration").get(
+            pk=arrow.legacy_route_id
+        )
+        deliveries[str(arrow.destination_id)] = _legacy_delivery(
+            source, provider.pk, arrow.destination_id, cache
+        )
+    return deliveries
 
 
 def arrow_deliveries(provider_id, cache=None):
@@ -657,8 +680,10 @@ def validate(plan: Optional[Plan] = None) -> Validation:
             if planned is not None and key not in planned:
                 continue
             if destination_id not in after:
-                # only a pair outside the default route migrates disabled on purpose
-                if key in disabled and key not in default_destinations:
+                # only a pair outside the default route migrates disabled on purpose, and
+                # never one of a provider that already had graph rows
+                planned_enabled = planned is not None and planned[key].enabled
+                if key in disabled and key not in default_destinations and not planned_enabled:
                     result.expected_disabled.append(key)
                 else:
                     result.missing.append(key)

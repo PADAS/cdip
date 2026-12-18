@@ -957,12 +957,58 @@ def test_a_second_apply_only_converts_the_legacy_routes_made_since(
     second = _apply_with_snapshot(tmp_path, "two.json")
 
     assert arrows_before <= set(Route.objects.filter(provider=provider).values_list("pk", flat=True))
-    assert Route.objects.filter(provider=provider, destination=d2).exists()
+    # the untouched legacy route delivered (routing_rules counts it), so its arrow must too
+    assert arrow(provider, d2).enabled
     assert not Route.objects.filter(pk=later.pk, legacy_route_id__isnull=True, provider__isnull=True).exclude(
         superseded=True
     ).exists() or Route.objects.filter(pk=later.pk).exists()
     call_command("migrate_routes_to_pairs", "--rollback", "--snapshot", first, "--snapshot", second, stdout=io.StringIO())
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
+
+
+def test_a_later_legacy_route_of_a_migrated_provider_keeps_its_own_configuration_and_validates(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1], data=mappings(provider, d1, d2, default="old")))
+    _apply_with_snapshot(tmp_path, "one.json")
+    make_route([provider], [d2], data=mappings(provider, d2, default="later"))
+    plan = route_graph.build_plan()
+    assert [(p.reason, p.enabled) for p in plan.pairs] == [("untouched_legacy", True)]
+
+    _apply_with_snapshot(tmp_path, "two.json")
+
+    assert arrow(provider, d2).configuration.data == mappings(provider, d2, default="later")
+    assert route_graph.validate().ok
+
+
+def test_a_later_legacy_pair_that_ends_up_disabled_is_missing_not_expected(
+    make_provider, make_destination, make_route
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    migrate()
+    make_route([provider], [d2])
+    plan = route_graph.build_plan()
+    route_graph.apply_plan(plan)
+    Route.objects.filter(pk=arrow(provider, d2).pk).update(enabled=False)
+
+    result = route_graph.validate(plan)
+
+    assert result.missing == [(str(provider.pk), str(d2.pk))]
+    assert result.expected_disabled == []
+
+
+def test_dry_run_lists_the_pairs_that_stop_delivering(make_provider, make_destination, make_route):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    make_route([provider], [d2])
+    out = io.StringIO()
+
+    call_command("migrate_routes_to_pairs", stdout=out)
+
+    assert f"stops delivering: {provider.pk} -> {d2.pk} reason=non_default_only" in out.getvalue()
+    assert f"-> {d1.pk}" not in out.getvalue()
 
 
 def test_a_pair_that_already_has_an_arrow_is_not_converted_again(

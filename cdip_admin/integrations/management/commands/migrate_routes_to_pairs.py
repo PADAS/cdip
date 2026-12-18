@@ -70,11 +70,16 @@ class Command(BaseCommand):
         for route_id, reason in sorted(plan.unmigrated.items()):
             self.stdout.write(f"not migrated: route {route_id} ({reason})")
         for pair in plan.pairs:
-            if len(pair.route_ids) > 1 or not pair.enabled:
-                self.stdout.write(
-                    f"review: {pair.provider_id} -> {pair.destination_id} "
-                    f"reason={pair.reason} routes={','.join(pair.route_ids)}"
-                )
+            if not pair.enabled:
+                label = "stops delivering"
+            elif len(pair.route_ids) > 1:
+                label = "review"
+            else:
+                continue
+            self.stdout.write(
+                f"{label}: {pair.provider_id} -> {pair.destination_id} "
+                f"reason={pair.reason} routes={','.join(pair.route_ids)}"
+            )
         if not options["apply"]:
             self.stdout.write("Dry run. Nothing written; pass --apply.")
             return
