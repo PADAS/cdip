@@ -910,11 +910,26 @@ def test_apply_aborts_without_writing_when_the_arrows_would_not_deliver_what_the
     failed = route_graph.Validation(missing=[("p", "d")])
     mocker.patch.object(route_graph, "validate", return_value=failed)
 
-    with pytest.raises(CommandError, match="Validation failed"):
+    with pytest.raises(CommandError, match="Validation failed") as raised:
         call_command("migrate_routes_to_pairs", "--apply", "--snapshot", str(tmp_path / "s.json"), stdout=io.StringIO())
 
+    assert "missing p -> d" in str(raised.value)
     assert not Route.objects.filter(legacy_route_id__isnull=False).exists()
     assert not (tmp_path / "s.json").exists()
+
+
+def test_a_second_apply_validates_only_its_own_pairs_so_earlier_arrows_may_have_been_edited(
+    make_provider, make_destination, make_route, tmp_path
+):
+    provider, d1, d2 = make_provider(), make_destination(), make_destination()
+    set_default(provider, make_route([provider], [d1]))
+    _apply_with_snapshot(tmp_path, "one.json")
+    Route.objects.filter(pk=arrow(provider, d1).pk).update(enabled=False)
+    make_route([provider], [d2])
+
+    _apply_with_snapshot(tmp_path, "two.json")
+
+    assert arrow(provider, d2).legacy_route_id is not None
 
 
 def test_apply_takes_a_lock_on_the_route_tables(make_provider, make_destination, make_route):

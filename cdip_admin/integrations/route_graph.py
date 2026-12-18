@@ -262,12 +262,19 @@ def _apply(allow_unmigrated):
     )
     with connection.cursor() as cursor:
         cursor.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE")
-    snapshot = _apply_plan(build_plan(), allow_unmigrated)
-    result = validate()
+    plan = build_plan()
+    snapshot = _apply_plan(plan, allow_unmigrated)
+    # pairs an earlier run migrated may have been edited since, legitimately
+    result = validate(plan)
     if not result.ok:
+        failing = [
+            f"{kind} {provider_id} -> {destination_id}"
+            for kind, pairs in (("missing", result.missing), ("extra", result.extra), ("differing", result.differing))
+            for provider_id, destination_id in sorted(pairs)
+        ]
         raise RuntimeError(
             f"Validation failed, nothing written: {len(result.missing)} missing, "
-            f"{len(result.extra)} extra, {len(result.differing)} differing."
+            f"{len(result.extra)} extra, {len(result.differing)} differing:\n" + "\n".join(failing)
         )
     return snapshot
 
@@ -608,16 +615,21 @@ class Validation:
         return not (self.missing or self.extra or self.differing)
 
 
-def validate() -> Validation:
-    """Compare, per provider, (destination, configuration, filters) before and after.
+def validate(plan: Optional[Plan] = None) -> Validation:
+    """Compare, per provider, (destination, configuration, filters) before and after;
+    with a plan, only its pairs.
 
     A pair that delivers today but whose arrow was migrated disabled (it was only in
     a non-default route, or the provider has no default route) is an expected
     exception, reported but not a failure."""
     result = Validation()
-    provider_ids = set(
-        str(p) for p in RouteProvider.objects.values_list("integration_id", flat=True)
-    ) | set(str(p) for p in Route.objects.filter(provider__isnull=False, destination__isnull=False).values_list("provider_id", flat=True))
+    planned = None if plan is None else {(p.provider_id, p.destination_id): p for p in plan.pairs}
+    if planned is not None:
+        provider_ids = {provider_id for provider_id, _ in planned}
+    else:
+        provider_ids = set(
+            str(p) for p in RouteProvider.objects.values_list("integration_id", flat=True)
+        ) | set(str(p) for p in Route.objects.filter(provider__isnull=False, destination__isnull=False).values_list("provider_id", flat=True))
     disabled = {
         (str(p), str(d))
         for p, d in Route.objects.filter(
@@ -642,6 +654,8 @@ def validate() -> Validation:
         after = arrow_deliveries(provider_id, cache)
         for destination_id in before.keys() | after.keys():
             key = (provider_id, destination_id)
+            if planned is not None and key not in planned:
+                continue
             if destination_id not in after:
                 # only a pair outside the default route migrates disabled on purpose
                 if key in disabled and key not in default_destinations:
