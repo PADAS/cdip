@@ -5,6 +5,7 @@ from rest_framework import permissions
 from activity_log.models import ActivityLog
 from core.enums import RoleChoices
 from accounts.models import AccountProfileOrganization
+from integrations import provider_views
 from integrations.models import Integration, Route
 
 
@@ -100,13 +101,36 @@ def get_user_org(request, view) -> str:
         route = Route.objects.filter(id=route_id).first() if route_id else None
         org_id = str(route.owner_id) if route else None
     elif view.basename == "routes":
-        if view.action in ["retrieve", "update", "partial_update", "destroy", "delete_configuration"]:
+        if view.action in ["switch_group", "edit_group_settings"]:
+            # The group belongs to a provider, so authz keys on the provider's organization,
+            # which can differ from the owner of the route that was addressed.
+            try:
+                route = Route.objects.filter(id=uuid.UUID(str(context.get("pk")))).first()
+            except (ValueError, TypeError, AttributeError):
+                route = None
+            group_provider = None
+            if route and route.provider_id:
+                group_provider = route.destination if provider_views.return_of(route) else route.provider
+            org_id = str(group_provider.owner_id) if group_provider else None
+        elif view.action in ["retrieve", "update", "partial_update", "destroy", "delete_configuration"]:
             route_id = context.get("pk")
             org_id = str(Route.objects.get(id=route_id).owner.id) if route_id else None
         elif request.data.get("owner"):
             org_id = request.data.get("owner")  # Create or Update
         else:
+            # An arrow without an explicit owner belongs to the organization of its
+            # provider, or of its destination while it is a draft without a provider.
             org_id = None
+            for key in ("provider", "destination"):
+                raw = _request_data_get(request, key)
+                try:
+                    integration_id = str(uuid.UUID(str(raw))) if raw else None
+                except (ValueError, TypeError, AttributeError):
+                    integration_id = None
+                integration = Integration.objects.filter(id=integration_id).first() if integration_id else None
+                if integration:
+                    org_id = str(integration.owner_id)
+                    break
     elif view.basename == "logs" and (log_id := context.get("pk")):
         # log_id = context.get("pk")
         log = ActivityLog.objects.get(id=log_id) if log_id else None
@@ -129,7 +153,8 @@ class IsOrgAdmin(permissions.BasePermission):
         "integration-types": ["execute_reference_action"],
         "actions": ["execute"],
         "sources": ["list", "create", "retrieve", "update", "partial_update", "destroy"],
-        "routes": ["list", "create", "retrieve", "update", "partial_update", "destroy", "delete_configuration"],
+        "routes": ["list", "create", "retrieve", "update", "partial_update", "destroy", "delete_configuration",
+                   "switch_group", "edit_group_settings"],
         "filters": ["list", "create", "retrieve", "update", "partial_update", "destroy", "sources"],
         "logs": ["list", "retrieve", "revert"]
     }

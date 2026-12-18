@@ -12,7 +12,8 @@ from urllib.parse import urljoin, urlparse
 from core.models import UUIDAbstractModel, TimestampedModel
 from django_celery_beat.models import IntervalSchedule, PeriodicTask
 from django.db import models, transaction, IntegrityError
-from django.db.models import Subquery
+from django.db.models import Q, Subquery
+from integrations.legacy_routes import live_legacy
 from django.conf import settings
 from django.contrib.auth import get_user_model
 
@@ -272,7 +273,8 @@ class ProvidersManager(models.Manager):
     def get_queryset(self):
         # Return integrations being used as a provider in any connection
         return super().get_queryset().filter(
-            routing_rules_by_provider__isnull=False
+            live_legacy("routing_rules_by_provider")
+            | Q(routes_out__destination__isnull=False)
         ).distinct()
 
 
@@ -356,7 +358,7 @@ class Integration(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
             HealthCheckSettings.objects.get_or_create(integration=self)
         else:  # Updated
             if self.tracker.has_changed("enabled"):
-                if self.is_used_as_provider:
+                if self.routing_rules.exists():
                     # Disable/Enable related periodic tasks for pull actions
                     for config in self.periodic_pull_action_configurations:
                         if config.periodic_task:
@@ -405,20 +407,45 @@ class Integration(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
 
     @property
     def routing_rules(self):
-        return self.routing_rules_by_provider.all()
+        """What routing delivers for this provider: its enabled arrows plus the legacy
+        routes that have not been migrated. Disabled arrows and drafts never deliver, and
+        a migrated legacy row is replaced by its arrows. Oldest first: cdip-routing keeps this
+        order to pick the route that wins a destination two routes reach."""
+        arrows = Q(provider=self, destination__isnull=False, enabled=True)
+        legacy = Q(
+            data_providers=self,
+            provider__isnull=True,
+            legacy_route_id__isnull=True,
+            superseded=False,
+        )
+        return Route.objects.filter(arrows | legacy).distinct().order_by("created_at", "id")
 
     @property
     def is_used_as_provider(self):
-        return self.routing_rules_by_provider.exists()
+        return (
+            Route.objects.filter(provider=self, destination__isnull=False).exists()
+            or self.routing_rules_by_provider.filter(
+                provider__isnull=True, legacy_route_id__isnull=True, superseded=False
+            ).exists()
+        )
 
     @property
     def is_used_as_destination(self):
-        return self.routing_rules_by_destination.exists()
+        return (
+            Route.objects.filter(destination=self, provider__isnull=False).exists()
+            or self.routing_rules_by_destination.filter(
+                provider__isnull=True, legacy_route_id__isnull=True, superseded=False
+            ).exists()
+        )
 
     @property
     def destinations(self):
-        destinations = self.routing_rules.values("destinations").distinct()
-        return Integration.objects.filter(id__in=Subquery(destinations))
+        rules = self.routing_rules
+        via_m2m = rules.filter(provider__isnull=True).values("destinations")
+        via_fk = rules.filter(provider__isnull=False).values("destination")
+        return Integration.objects.filter(
+            Q(id__in=Subquery(via_m2m)) | Q(id__in=Subquery(via_fk))
+        )
 
     @cached_property
     def api_key(self):
@@ -557,7 +584,7 @@ class IntegrationConfiguration(ChangeLogMixin, UUIDAbstractModel, TimestampedMod
             periodic_task_params = {
                 "name": task_name,
                 "task": "integrations.tasks.run_integration",
-                "enabled": self.integration.is_used_as_provider,  # Disable pull action trigger until used as provider
+                "enabled": self.integration.enabled and self.integration.routing_rules.exists(),  # Disable pull action trigger until used as provider
                 "kwargs": json.dumps({
                     "integration_id": str(self.integration_id),
                     "action_id": self.action.value,
@@ -784,14 +811,82 @@ class Route(ChangeLogMixin, UUIDAbstractModel, TimestampedModel):
         default=dict,
         verbose_name="Additional JSON Configuration"
     )
+    # Graph model (POC): a row with `provider` and `destination` set is one arrow.
+    # Rows with neither are legacy hyperedges that were not migrated; the M2M
+    # tables above stay until the cutover so the migration can be reversed.
+    provider = models.ForeignKey(
+        "integrations.Integration",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="routes_out",
+        verbose_name="Provider",
+    )
+    destination = models.ForeignKey(
+        "integrations.Integration",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="routes_in",
+        verbose_name="Destination",
+    )
+    enabled = models.BooleanField(default=True)
+    notes = models.TextField(blank=True)
+    # The name was generated from the end names, not typed: it is rebuilt on read, so a
+    # renamed integration never leaves its old name behind, and masked where an end is hidden.
+    name_is_auto = models.BooleanField(default=False)
+    # What the migration replaced, so it can be reversed: the legacy route this
+    # arrow came from and the configuration it had before being trimmed.
+    legacy_route_id = models.UUIDField(null=True, blank=True, editable=False)
+    legacy_configuration = models.ForeignKey(
+        "integrations.RouteConfiguration",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        editable=False,
+        related_name="routes_by_legacy_configuration",
+    )
+    # A legacy hyperedge whose pairs now live in arrows. Kept so the migration can be
+    # rolled back; hidden from the API and from routing.
+    superseded = models.BooleanField(default=False, editable=False)
     integration_field = "first_provider"
 
     @property
+    def is_graph_row(self):
+        """Arrow or draft: provider and destination are the source of truth, not the M2M."""
+        return bool(self.provider_id or self.destination_id or self.legacy_route_id)
+
+    @property
+    def is_draft(self):
+        return self.is_graph_row and not (self.provider_id and self.destination_id)
+
+    def effective_providers(self):
+        if self.is_graph_row:
+            return Integration.objects.filter(pk=self.provider_id)
+        return self.data_providers.all()
+
+    def effective_destinations(self):
+        if self.is_graph_row:
+            return Integration.objects.filter(pk=self.destination_id)
+        return self.destinations.all()
+
+    @property
     def first_provider(self):
-        return self.data_providers.first()
+        return self.provider or self.data_providers.first()
 
     class Meta:
         ordering = ("owner", "name", )
+        constraints = [
+            models.UniqueConstraint(
+                fields=("provider", "destination"),
+                condition=models.Q(provider__isnull=False, destination__isnull=False),
+                name="unique_route_provider_destination",
+            ),
+            models.CheckConstraint(
+                check=~models.Q(provider=models.F("destination")),
+                name="route_provider_ne_destination",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.owner}: {self.name}"
